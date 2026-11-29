@@ -59,7 +59,7 @@ describe('transaction integrity', () => {
 });
 describe('Congress event dates', () => {
   it('keeps a missing disclosure date unknown', () => {
-    const row=mapBffTrade({politicianName:'Jane Doe',chamber:'House',ticker:'TEST',txType:'buy',txDate:'2026-09-01',sizeRangeLow:1000,sizeRangeHigh:15000},'2026-09-27T12:00:00Z');
+    const row=mapBffTrade({politicianName:'Jane Doe',chamber:'House',ticker:'TEST',txType:'buy',txDate:'2026-09-01',value:8000},'2026-09-27T12:00:00Z');
     expect(row?.tradeDate).toBe('2026-09-01');expect(row?.disclosureDate).toBe('');expect(row?.daysToDisclose).toBeNull();
   });
   it('rejects rolled-over dates and yearless date inference', () => {

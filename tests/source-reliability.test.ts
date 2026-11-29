@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRequestPacer, retryTransient, SourceHttpError } from '../electron/scraper/reliability';
-import { parseAtomFilings, scrapeEdgar } from '../electron/scraper/edgar';
+import { lookbackDates, parseEftsPage, parseSubmission, scrapeEdgar } from '../electron/scraper/edgar';
 import type { BrowserContext } from 'playwright';
 
-const feed = (n: number) => `<feed>${Array.from({ length: n }, (_, i) => `<entry><category label="form type" term="4"/><link href="https://www.sec.gov/Archives/edgar/data/1/0000000001-26-00000${i}-index.htm"/><updated>2026-09-22</updated></entry>`).join('')}</feed>`;
 const ownership = (code: string) => `<ownershipDocument><issuer><issuerTradingSymbol>ABC</issuerTradingSymbol></issuer><nonDerivativeTable><nonDerivativeTransaction><transactionCoding><transactionCode>${code}</transactionCode></transactionCoding><transactionDate><value>2026-09-21</value></transactionDate><transactionAmounts><transactionShares><value>10</value></transactionShares><transactionPricePerShare><value>20</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></nonDerivativeTable></ownershipDocument>`;
 const context = {} as BrowserContext;
 
@@ -45,64 +44,118 @@ describe('bounded source recovery', () => {
   });
 });
 
-describe('EDGAR coverage', () => {
-  it('rejects an HTML block page but accepts a genuinely empty Atom feed', () => {
-    expect(() => parseAtomFilings('<html>Access denied</html>')).toThrow('invalid Atom');
-    expect(parseAtomFilings('<feed/>')).toEqual([]);
+// Shapes copied from live EDGAR responses (2026-11-25): one EFTS hit and the
+// head of a full submission `.txt`.
+const DAY = '2026-11-27';
+const hit = (n: number, form = '4') => ({
+  _id: `0002166516-26-00000${n}:ownership.xml`,
+  _source: { ciks: ['0002166516', '0001175680'], file_date: DAY, form, root_forms: ['4'], adsh: `0002166516-26-00000${n}`, sequence: 1 },
+});
+const page = (total: number, hits: unknown[]) => Response.json({ hits: { total: { value: total, relation: 'eq' }, hits } });
+const submission = (code: string, accepted = '20261127173451') => `<SEC-DOCUMENT>0002166516-26-000004.txt : 20261127
+<SEC-HEADER>0002166516-26-000004.hdr.sgml : 20261127
+<ACCEPTANCE-DATETIME>${accepted}
+ACCESSION NUMBER:		0002166516-26-000004
+CONFORMED SUBMISSION TYPE:	4
+</SEC-HEADER>
+<DOCUMENT>
+<TYPE>4
+<TEXT>
+<XML>
+<?xml version="1.0"?>
+${ownership(code)}
+</XML>
+</TEXT>
+</DOCUMENT>
+</SEC-DOCUMENT>`;
+/** EFTS answers `hits` for DAY and an empty page for the six earlier lookback days. */
+const edgarFetch = (hits: unknown[], filing: (url: string) => Response, total = hits.length) => vi.fn(async (url: string) => {
+  if (url.includes('efts.sec.gov')) return url.includes(`startdt=${DAY}`) ? page(total, hits) : page(0, []);
+  return filing(url);
+});
+const nothingRead = () => new Set<string>();
+
+describe('EDGAR discovery and reading', () => {
+  beforeEach(() => { vi.setSystemTime(new Date('2026-11-27T20:00:00Z')); });
+
+  it('rejects an invalid search page but accepts an empty one', () => {
+    expect(() => parseEftsPage({ error: 'blocked' })).toThrow('invalid page');
+    expect(parseEftsPage({ hits: { total: { value: 0 }, hits: [] } })).toEqual({ total: 0, filings: [] });
   });
 
-  it('excludes prefix matches before deduplication and accepts Form 4 amendments', () => {
-    const purchase = feed(1);
-    const unrelated = purchase.replace('term="4"', 'term="424B2"').replace('<feed>', '').replace('</feed>', '');
-    expect(parseAtomFilings(purchase.replace('<feed>', '<feed>' + unrelated))).toHaveLength(1);
-    expect(parseAtomFilings(purchase.replace('term="4"', 'term="4/A"'))).toHaveLength(1);
-    expect(parseAtomFilings(purchase.replace('term="4"', 'term="40-F"'))).toEqual([]);
+  it('maps a search hit to the filing folder and file date', () => {
+    expect(parseEftsPage({ hits: { total: { value: 1 }, hits: [hit(4)] } }).filings).toEqual([{
+      cik: '2166516',
+      accession: '0002166516-26-000004',
+      indexUrl: 'https://www.sec.gov/Archives/edgar/data/2166516/000216651626000004/0002166516-26-000004-index.htm',
+      filingDate: DAY,
+    }]);
+    expect(parseEftsPage({ hits: { total: { value: 1 }, hits: [hit(4, '4/A')] } }).filings).toHaveLength(1);
   });
 
-  it('supports the Atom title as a form-type fallback', () => {
-    expect(parseAtomFilings(feed(1).replace('<category label="form type" term="4"/>', '<title>4 - Example (Issuer)</title>'))).toHaveLength(1);
+  it('reads the New York acceptance time and the ownership XML from a submission', () => {
+    const parsed = parseSubmission(submission('P', '20261125173451'));
+    expect(parsed.acceptedAt).toBe('2026-11-25T22:34:51.000Z'); // EST = UTC-5
+    expect(parseSubmission(submission('P', '20260715093000')).acceptedAt).toBe('2026-07-15T13:30:00.000Z'); // EDT = UTC-4
+    expect(parsed.ownershipXml).toContain('<ownershipDocument>');
+    expect(() => parseSubmission('<SEC-DOCUMENT>')).toThrow('acceptance time');
+    expect(() => parseSubmission('<ACCEPTANCE-DATETIME>20261125173451\n<XML><other/></XML>')).toThrow('ownership document');
   });
 
-  it('reports a failed feed as a failure, not zero purchases', async () => {
+  it('searches seven New York calendar days, today first', () => {
+    expect(lookbackDates(Date.parse('2026-11-30T03:00:00Z'))).toEqual(
+      ['2026-11-29', '2026-11-28', '2026-11-27', '2026-11-26', '2026-11-25', '2026-11-24', '2026-11-23']);
+  });
+
+  it('reports a blocked search as a failure, not zero purchases', async () => {
     const fetch = vi.fn().mockResolvedValue(new Response('denied', { status: 403 }));
     vi.stubGlobal('fetch', fetch);
-    const result = expect(scrapeEdgar(context)).rejects.toThrow('HTTP 403');
+    const result = expect(scrapeEdgar(context, vi.fn(), nothingRead)).rejects.toThrow('HTTP 403');
     await vi.runAllTimersAsync();
     await result;
     expect(fetch).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps purchases when another filing fails and reports incomplete coverage', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url.includes('browse-edgar')) return new Response(feed(2));
-      if (url.includes('000000000126000001')) return new Response('missing', { status: 404 });
-      if (url.endsWith('index.json')) return Response.json({ directory: { item: [{ name: 'metadata.xml' }, { name: 'form4.xml' }] } });
-      if (url.endsWith('metadata.xml')) return new Response('<metadata/>');
-      return new Response(ownership('P'));
-    }));
-    const report = vi.fn();
-    const result = scrapeEdgar(context, report);
+  it('pages a day past 100 hits', async () => {
+    const fetch = edgarFetch([hit(1)], () => new Response(submission('S')), 150);
+    vi.stubGlobal('fetch', fetch);
+    const result = scrapeEdgar(context, vi.fn(), nothingRead);
     await vi.runAllTimersAsync();
-    expect((await result).map((r) => r.ticker)).toEqual(['ABC']);
-    expect(report).toHaveBeenCalledWith(expect.stringContaining('1/2 filings read, 1 failed'));
+    await result;
+    const dayPages = fetch.mock.calls.map(([u]) => String(u)).filter((u) => u.includes(`startdt=${DAY}`));
+    expect(dayPages.map((u) => new URL(u).searchParams.get('from'))).toEqual(['0', '100']);
   });
 
-  it('does not call valid sale-only filings a broken source', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
-      if (url.includes('browse-edgar')) return new Response(feed(1));
-      if (url.endsWith('index.json')) return Response.json({ directory: { item: [{ name: 'form4.xml' }] } });
-      return new Response(ownership('S'));
-    }));
+  it('keeps purchases when another filing fails and records only filings it read', async () => {
+    vi.stubGlobal('fetch', edgarFetch([hit(1), hit(2)], (url) =>
+      url.includes('0002166516-26-000002') ? new Response('missing', { status: 404 }) : new Response(submission('P'))));
     const report = vi.fn();
-    const result = scrapeEdgar(context, report);
+    const result = scrapeEdgar(context, report, nothingRead);
     await vi.runAllTimersAsync();
-    expect(await result).toEqual([]);
-    expect(report).toHaveBeenCalledWith(expect.stringContaining('bounded'));
-    expect(report).not.toHaveBeenCalledWith(expect.stringContaining('failed'));
+    const run = await result;
+    expect(run.trades.map((t) => [t.ticker, t.revisionAt, t.filingDate])).toEqual([['ABC', '2026-11-27T22:34:51.000Z', DAY]]);
+    expect(run.read).toEqual([{ accession: '0002166516-26-000001', filingDate: DAY }]);
+    expect(report).toHaveBeenCalledWith(expect.stringContaining('1/2 new filings read'));
+    expect(report).toHaveBeenCalledWith(expect.stringContaining('1 failed'));
   });
-});
 
-it('retains a precise source publication instant but does not invent one for date-only feeds', () => {
-  expect(parseAtomFilings(feed(1))[0].revisionAt).toBeUndefined();
-  expect(parseAtomFilings(feed(1).replace('2026-09-22','2026-09-22T15:00:00-04:00'))[0].revisionAt).toBe('2026-09-22T15:00:00-04:00');
+  it('records sale-only filings as read without calling the source broken', async () => {
+    vi.stubGlobal('fetch', edgarFetch([hit(1)], () => new Response(submission('S'))));
+    const report = vi.fn();
+    const result = scrapeEdgar(context, report, nothingRead);
+    await vi.runAllTimersAsync();
+    expect(await result).toEqual({ trades: [], read: [{ accession: '0002166516-26-000001', filingDate: DAY }] });
+    expect(report).not.toHaveBeenCalled();
+  });
+
+  it('does not fetch filings an earlier run already read', async () => {
+    const fetch = edgarFetch([hit(1), hit(2)], () => new Response(submission('P')));
+    vi.stubGlobal('fetch', fetch);
+    const result = scrapeEdgar(context, vi.fn(), () => new Set(['0002166516-26-000001']));
+    await vi.runAllTimersAsync();
+    const run = await result;
+    const filingUrls = fetch.mock.calls.map(([u]) => String(u)).filter((u) => u.endsWith('.txt'));
+    expect(filingUrls).toEqual(['https://www.sec.gov/Archives/edgar/data/2166516/000216651626000002/0002166516-26-000002.txt']);
+    expect(run.read.map((r) => r.accession)).toEqual(['0002166516-26-000002']);
+  });
 });

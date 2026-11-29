@@ -3,20 +3,21 @@ import { scopedFetch } from './cancellation';
 import { XMLParser } from 'fast-xml-parser';
 import type { FilingEvent } from '../../src/types';
 import { cleanText, isValidTicker, canonicalTicker } from './util';
-import { getCikTickerMap } from './sellside';
+import { getCikTickerMap, SEC_USER_AGENT } from './sellside';
 
 /**
- * SC 13D / 13G radar — 5%+ stake disclosures from EDGAR's "current events"
- * Atom feeds (13D = activist intent; 13G = passive large holder; /A =
- * amendment). Each filing appears once per associated party: the SUBJECT
- * entry's CIK resolves to the ticker via company_tickers.json, and the
- * "Filed by" entry supplies the fund/person name. Plain fetch, no browser.
+ * SCHEDULE 13D / 13G radar — 5%+ stake disclosures from EDGAR's "current
+ * events" Atom feeds (13D = activist intent; 13G = passive large holder; /A =
+ * amendment). EDGAR names these forms `SCHEDULE 13D` / `SCHEDULE 13G`; the
+ * legacy `SC 13D` / `SC 13G` feeds return no entries. Each filing appears
+ * once per associated party: the SUBJECT entry's CIK resolves to the ticker
+ * via company_tickers.json, and the "Filed by" entry supplies the fund/person
+ * name. Plain fetch, no browser.
  */
 
-const SEC_UA = 'insider-whale-terminal/1.0 (marcel.rogls@gmail.com)';
 const FEEDS = [
-  'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=SC+13D&company=&dateb=&owner=include&count=100&output=atom',
-  'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=SC+13G&company=&dateb=&owner=include&count=100&output=atom',
+  'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=SCHEDULE+13D&company=&dateb=&owner=include&count=100&output=atom',
+  'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=SCHEDULE+13G&company=&dateb=&owner=include&count=100&output=atom',
 ];
 
 const xml = new XMLParser({ ignoreAttributes: false, parseTagValue: false });
@@ -48,7 +49,7 @@ export function parseActivistAtom(atomText: string, cikMap: ReadonlyMap<number, 
   const groups = new Map<string, Group>();
   for (const entry of entries) {
     const title = typeof entry.title === 'string' ? entry.title : '';
-    const m = /^(SC 13[DG](?:\/A)?)\s*-\s*(.+?)\s*\((\d{10})\)\s*\(([^)]+)\)\s*$/.exec(title.trim());
+    const m = /^(SCHEDULE 13[DG](?:\/A)?)\s*-\s*(.+?)\s*\((\d{10})\)\s*\(([^)]+)\)\s*$/.exec(title.trim());
     if (!m) continue;
     const [, type, name, cikStr, partyRole] = m;
     const href = entry.link?.['@_href'] ?? '';
@@ -89,7 +90,7 @@ export async function fetchActivistFilings(reportIssue: (message: string) => voi
   let completed = 0;
   for (const feed of FEEDS) {
     try {
-      const res = await scopedFetch(feed, { headers: { 'User-Agent': SEC_UA }, signal: AbortSignal.timeout(15_000) });
+      const res = await scopedFetch(feed, { headers: { 'User-Agent': SEC_USER_AGENT }, signal: AbortSignal.timeout(15_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const body = await res.text();
       if (!/<feed[\s>]/.test(body)) throw new Error('Invalid activist Atom feed');

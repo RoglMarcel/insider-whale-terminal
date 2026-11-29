@@ -26,6 +26,7 @@ import {
   MAX_OPTION_BASE_POINTS,
   MAX_OPTIONS_SCORE_TOTAL,
   DEFAULT_SCORING_CONFIG,
+  isActivistFiling,
   type ScoringConfig,
 } from '../src/types';
 import { admissibleTrade } from '../src/lib/tradeEligibility';
@@ -1001,7 +1002,7 @@ export function scoreTicker(agg: TickerAggregate, config: ScoringConfig = DEFAUL
   // 13D/13G radar — activist / large-holder stakes on the same ticker.
   if (agg.filingEvents?.length) {
     for (const f of agg.filingEvents.slice(0, 2)) {
-      const kind = f.type.startsWith('SC 13D') ? 'activist stake' : 'large-holder stake';
+      const kind = isActivistFiling(f.type) ? 'activist stake' : 'large-holder stake';
       notes.push(`⚡ ${f.type} filed${f.filer ? ` by ${f.filer}` : ''} (${kind}, ${f.filedDate})`);
     }
   }

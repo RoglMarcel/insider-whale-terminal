@@ -133,10 +133,13 @@ interface BffTrade {
   asset?: { assetTicker?: string; issuerTicker?: string };
   txType?: string;
   type?: string;
+  /**
+   * Dollars: the disclosed bracket's midpoint (8000 for $1,001–$15,000), or
+   * the exact amount when one was filed. The BFF's `size`, `sizeRangeLow` and
+   * `sizeRangeHigh` are SHARE counts derived from it via `price`, so they are
+   * not read.
+   */
   value?: number;
-  size?: string;
-  sizeRangeLow?: number;
-  sizeRangeHigh?: number;
   txDate?: string;
   tradeDate?: string;
   pubDate?: string;
@@ -169,7 +172,7 @@ export function mapBffTrade(t: BffTrade, scrapedAt: string): PoliticianTrade | n
   const disclosureDate = toYmd(t.pubDate ?? t.filingDate);
 
 
-  const amountMidpoint = amountToMidpoint(t.sizeRangeLow, t.sizeRangeHigh, t.size ?? (t.value ? String(t.value) : ''));
+  const amountMidpoint = typeof t.value === 'number' ? amountToMidpoint(undefined, undefined, String(t.value)) : 0;
   if (!(amountMidpoint > 0)) return null;
 
   const committees = pol.committees ?? t.committees ?? [];

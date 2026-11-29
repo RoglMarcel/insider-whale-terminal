@@ -9,6 +9,7 @@ import { tradeFingerprint, selectTradeRevisions } from './tradeRevisions';
 import { dedupTrades } from './tradeDedup';
 import { admissibleTrade } from '../src/lib/tradeEligibility';
 import { eventDate } from '../src/lib/utcDate';
+import type { EdgarFilingRead } from './scraper/edgar';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -282,7 +283,7 @@ CREATE INDEX IF NOT EXISTS idx_politician_trades_ticker ON politician_trades(tic
 CREATE TABLE IF NOT EXISTS filing_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   ticker TEXT NOT NULL,
-  type TEXT NOT NULL,        -- 'SC 13D' | 'SC 13D/A' | 'SC 13G' | 'SC 13G/A'
+  type TEXT NOT NULL,        -- 'SCHEDULE 13D' | 'SCHEDULE 13D/A' | 'SCHEDULE 13G' | 'SCHEDULE 13G/A'
   filer TEXT,
   filed_date TEXT NOT NULL,  -- YYYY-MM-DD
   url TEXT,
@@ -290,6 +291,15 @@ CREATE TABLE IF NOT EXISTS filing_events (
   UNIQUE(ticker, type, filer, filed_date)
 );
 CREATE INDEX IF NOT EXISTS idx_filing_events_ticker ON filing_events(ticker, filed_date);
+
+-- EDGAR Form 4 read ledger: filings already read (with or without purchases),
+-- so each scrape reads only filings it has not seen. Recorded only after the
+-- run's trades were persisted.
+CREATE TABLE IF NOT EXISTS edgar_filings_read (
+  accession TEXT PRIMARY KEY,  -- dashed accession number
+  filing_date TEXT NOT NULL,   -- YYYY-MM-DD (EDGAR file date)
+  read_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS backtest_runs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1308,7 +1318,7 @@ export function getPoliticianTradeTickers(days = 90): string[] {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Activist / large-holder filing events (SC 13D/13G)
+// Activist / large-holder filing events (SCHEDULE 13D/13G)
 // ──────────────────────────────────────────────────────────────────────────
 
 /** Insert events; returns the subset that was NEW (not seen before). */
@@ -1329,6 +1339,26 @@ export function upsertFilingEvents(events: FilingEvent[]): FilingEvent[] {
   });
   tx(events);
   return fresh;
+}
+
+/** The subset of `accessions` an earlier scrape already read. */
+export function getReadEdgarAccessions(accessions: string[]): Set<string> {
+  if (!accessions.length) return new Set();
+  const rows = getDb()
+    .prepare(`SELECT accession FROM edgar_filings_read WHERE accession IN (SELECT value FROM json_each(?))`)
+    .all(JSON.stringify(accessions)) as { accession: string }[];
+  return new Set(rows.map((r) => r.accession));
+}
+
+export function markEdgarFilingsRead(filings: EdgarFilingRead[]): void {
+  const stmt = getDb().prepare(
+    `INSERT INTO edgar_filings_read (accession, filing_date, read_at) VALUES (?, ?, ?)
+     ON CONFLICT(accession) DO NOTHING`,
+  );
+  const now = new Date().toISOString();
+  getDb().transaction(() => {
+    for (const f of filings) stmt.run(f.accession, f.filingDate, now);
+  })();
 }
 
 export function getRecentFilingEvents(ticker: string, days = 90): FilingEvent[] {
@@ -1827,7 +1857,6 @@ export function getNetInsiderFlow(ticker: string, days = 90): InsiderFlowSummary
 const TRADE_SOURCE_RANK: Record<string, number> = {
   edgar: 0,
   openinsider: 1,
-  secform4: 2,
   // Curated/editorial feeds report rounded amounts and no transaction date, so
   // they must never overwrite a stored payload from a per-filing exact source.
   ceowatcher: 9,
@@ -2051,7 +2080,10 @@ export function updateEarnings(
 export function pruneOldData(retentionDays = 365): void {
   const cutoff = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
   const flowCutoff = new Date(Date.now() - 180 * 86_400_000).toISOString().slice(0, 10);
+  // The EDGAR read ledger only has to outlive the scraper's 7-day lookback.
+  const edgarReadCutoff = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
   const tx = getDb().transaction(() => {
+    getDb().prepare(`DELETE FROM edgar_filings_read WHERE filing_date < ?`).run(edgarReadCutoff);
     getDb().prepare(`DELETE FROM signals WHERE scraped_at < ?`).run(cutoff);
     getDb().prepare(`DELETE FROM scrape_log WHERE started_at < ?`).run(cutoff);
     getDb().prepare(`DELETE FROM insider_flow WHERE flow_date < ?`).run(flowCutoff);

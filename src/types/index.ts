@@ -18,9 +18,7 @@ export type ScraperSource =
   | 'edgar'
   | 'openinsider'
   | 'finviz'
-  | 'secform4'
   | 'marketbeat'
-  | 'insidermonitor'
   | 'quiverquant'
   | 'ceowatcher'
   | 'barchart'
@@ -306,7 +304,7 @@ export interface TickerAggregate {
    * input until backtested.
    */
   stats?: { shortPctFloat?: number; floatShares?: number; avgDollarVolume?: number; pctFrom52wHigh?: number };
-  /** Recent SC 13D/13G filings on this ticker (90d window; display/notes only). */
+  /** Recent SCHEDULE 13D/13G filings on this ticker (90d window; display/notes only). */
   filingEvents?: FilingEvent[];
   /** Distinct scraper sources that reported this ticker (pre-dedup corroboration). */
   sourceCount?: number;
@@ -533,17 +531,22 @@ export interface ScrapeError {
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// Activist / large-holder filings (SC 13D / 13G radar)
+// Activist / large-holder filings (SCHEDULE 13D / 13G radar)
 // ──────────────────────────────────────────────────────────────────────────
 
 export interface FilingEvent {
   ticker: string;
-  /** e.g. 'SC 13D', 'SC 13D/A', 'SC 13G'. */
+  /** EDGAR form type: 'SCHEDULE 13D', 'SCHEDULE 13D/A', 'SCHEDULE 13G', 'SCHEDULE 13G/A'. */
   type: string;
   /** Reporting person / fund, when resolvable from the filing feed. */
   filer: string | null;
   filedDate: string; // YYYY-MM-DD
   url: string;
+}
+
+/** A 13D (activist intent), as opposed to a passive 13G large-holder filing. */
+export function isActivistFiling(type: string): boolean {
+  return type.startsWith('SCHEDULE 13D');
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -805,7 +808,7 @@ export interface ScrapeResult {
   sourceHealth?: SourceHealthIssue[];
   /** Custom alert rules that fired this session. */
   alertHits?: AlertHit[];
-  /** SC 13D/13G filings first seen this session. */
+  /** SCHEDULE 13D/13G filings first seen this session. */
   filingEvents?: FilingEvent[];
   startedAt: string;
   finishedAt: string;
@@ -1188,9 +1191,7 @@ export const SCRAPER_SOURCES: readonly SourceMeta[] = [
   { key: 'edgar', label: 'SEC EDGAR', kind: 'insider', url: 'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&owner=include&count=100' },
   { key: 'openinsider', label: 'OpenInsider', kind: 'insider', url: 'http://openinsider.com/latest-insider-purchases-25k' },
   { key: 'finviz', label: 'Finviz Insider', kind: 'insider', url: 'https://finviz.com/insidertrading.ashx' },
-  { key: 'secform4', label: 'SECForm4', kind: 'insider', url: 'https://www.secform4.com/all-buys' },
   { key: 'marketbeat', label: 'MarketBeat', kind: 'insider', url: 'https://www.marketbeat.com/insider-trades/' },
-  { key: 'insidermonitor', label: 'Insider Monitor', kind: 'insider', url: 'http://www.insider-monitor.com/insider_stock_purchases.html' },
   { key: 'quiverquant', label: 'Quiver Insiders', kind: 'insider', url: 'https://www.quiverquant.com/insiders/' },
   { key: 'ceowatcher', label: 'CEOWatcher (IG)', kind: 'insider', url: 'https://www.instagram.com/ceowatcher/' },
   { key: 'barchart', label: 'Barchart Options', kind: 'options', url: 'https://www.barchart.com/options/unusual-activity/stocks' },
@@ -1371,9 +1372,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     edgar: true,
     openinsider: true,
     finviz: true,
-    secform4: true,
     marketbeat: true,
-    insidermonitor: true,
     quiverquant: true,
     ceowatcher: true,
     barchart: true,
