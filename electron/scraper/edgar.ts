@@ -103,6 +103,8 @@ export interface EdgarScrapeResult {
   trades: RawInsiderTrade[];
   /** Filings read and mapped this run (with or without purchases). */
   read: EdgarFilingRead[];
+  /** Filings in the lookback window that no earlier run had read. */
+  due: number;
 }
 
 export interface EftsPage {
@@ -255,13 +257,14 @@ export async function scrapeEdgar(
   const window = `${days[days.length - 1]}..${days[0]}`;
   if (!filings.length) {
     console.log(`[edgar] ${discovered.length} filings filed ${window}; all already read`);
-    return { trades: [], read: [] };
+    return { trades: [], read: [], due: 0 };
   }
 
   const out: RawInsiderTrade[] = [];
   const readNow: EdgarFilingRead[] = [];
   let next = 0;
   let failed = 0;
+  let budgetCut = 0;
   let stopped = false;
   let lastError = '';
   const workers = Array.from({ length: Math.min(CONCURRENCY, filings.length) }, async () => {
@@ -271,18 +274,21 @@ export async function scrapeEdgar(
         out.push(...(await fetchFiling(ref, read)));
         readNow.push({ accession: ref.accession, filingDate: ref.filingDate! });
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // A request the run's budget cut off is deferred to the next run, not failed.
+        if (message === 'EDGAR request budget exhausted') { budgetCut++; continue; }
         failed++;
-        lastError = error instanceof Error ? error.message : String(error);
+        lastError = message;
         if (error instanceof SourceHttpError && [403, 429].includes(error.status)) stopped = true;
       }
     }
   });
   await Promise.all(workers);
-  const deferred = filings.length - next;
+  const deferred = filings.length - next + budgetCut;
   const summary = `${readNow.length}/${filings.length} new filings read (${discovered.length} filed ${window}), ${failed} failed, ${deferred} deferred to the next run`;
   console.log(`[edgar] ${summary}; ${out.length} purchase rows`);
   if (!readNow.length && failed) throw new Error(`EDGAR read no filings: ${summary}; ${lastError}`);
   if (failed) reportIssue(`EDGAR coverage incomplete: ${summary}; ${lastError}`);
   else if (deferred) reportIssue(`EDGAR backlog: ${summary}`);
-  return { trades: out, read: readNow };
+  return { trades: out, read: readNow, due: filings.length };
 }

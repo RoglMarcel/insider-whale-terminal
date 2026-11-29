@@ -49,6 +49,7 @@ export function politician(over: Partial<PoliticianTrade> = {}): PoliticianTrade
     disclosureDate: ymd(0),
     daysToDisclose: 5,
     scrapedAt: new Date().toISOString(),
+    source: 'house',
     ...over,
   };
 }

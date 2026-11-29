@@ -4,7 +4,6 @@ import { selectTradeRevisions } from '../electron/tradeRevisions';
 import { dedupTrades } from '../electron/tradeDedup';
 import { trade } from './helpers';
 import { admissibleTrade } from '../src/lib/tradeEligibility';
-import { mapBffTrade, toYmd } from '../electron/scraper/capitoltrades';
 
 const owner = (cik: string, name: string) => ({reportingOwnerId:{rptOwnerCik:cik,rptOwnerName:name},reportingOwnerRelationship:{isDirector:'1'}});
 const tx = (date: string, shares=10) => ({transactionDate:{value:date},securityTitle:{value:'Common'},ownershipNature:{directOrIndirectOwnership:{value:'D'}},transactionCoding:{transactionCode:'P'},transactionAmounts:{transactionShares:{value:String(shares)},transactionPricePerShare:{value:'100'},transactionAcquiredDisposedCode:{value:'A'}}});
@@ -57,17 +56,6 @@ describe('transaction integrity', () => {
     expect(rows.filter(t=>admissibleTrade(t)).reduce((s,t)=>s+t.value,0)).toBe(10000);
   });
 });
-describe('Congress event dates', () => {
-  it('keeps a missing disclosure date unknown', () => {
-    const row=mapBffTrade({politicianName:'Jane Doe',chamber:'House',ticker:'TEST',txType:'buy',txDate:'2026-09-01',value:8000},'2026-09-27T12:00:00Z');
-    expect(row?.tradeDate).toBe('2026-09-01');expect(row?.disclosureDate).toBe('');expect(row?.daysToDisclose).toBeNull();
-  });
-  it('rejects rolled-over dates and yearless date inference', () => {
-    expect(toYmd('2026-02-30')).toBe('');expect(toYmd('02/30/2026')).toBe('');expect(toYmd('Sep 1')).toBe('');
-    expect(toYmd('09/01/2026')).toBe('2026-09-01');
-  });
-});
-
 it('does not resurrect another source version of the original after an amendment',()=>{
   const originalRows=map(original), amendmentRows=map(amended,[tx('2026-09-01',5)],true);
   const duplicate=trade({sourceUrl:originalRows[0].sourceUrl,tradeDate:'2026-09-01',value:1000,shares:10});

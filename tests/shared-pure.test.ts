@@ -357,7 +357,7 @@ describe('source metadata helpers', () => {
   });
   it('sourceLabel resolves main sources, side pipelines and unknown keys', () => {
     expect(sourceLabel('openinsider')).toBe('OpenInsider');
-    expect(sourceLabel('capitoltrades')).toBe('Congressional Trades');
+    expect(sourceLabel('congress')).toBe('Congressional Trades');
     expect(sourceLabel('made-up')).toBe('made-up');
   });
 });

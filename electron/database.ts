@@ -10,6 +10,7 @@ import { dedupTrades } from './tradeDedup';
 import { admissibleTrade } from '../src/lib/tradeEligibility';
 import { eventDate } from '../src/lib/utcDate';
 import type { EdgarFilingRead } from './scraper/edgar';
+import type { CongressReportRead } from './scraper/congress';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -276,9 +277,20 @@ CREATE TABLE IF NOT EXISTS politician_trades (
   disclosure_date TEXT NOT NULL,
   days_to_disclose INTEGER NOT NULL,
   scraped_at TEXT NOT NULL,
+  source TEXT,              -- 'house' | 'senate' (primary-source PTRs); NULL = legacy aggregator row
   UNIQUE(politician, ticker, trade_date, transaction_type)
 );
 CREATE INDEX IF NOT EXISTS idx_politician_trades_ticker ON politician_trades(ticker, trade_date);
+
+-- Congressional PTR read ledger: reports already read (with or without
+-- trades), so each scrape reads only new ones. Recorded only after the run's
+-- trades were persisted. report_id is 'house:<DocID>' or 'senate:<report id>'.
+CREATE TABLE IF NOT EXISTS congress_reports_read (
+  report_id TEXT PRIMARY KEY,
+  chamber TEXT NOT NULL,
+  filed_date TEXT NOT NULL,  -- YYYY-MM-DD
+  read_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS filing_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -465,6 +477,8 @@ export function runMigrations(database: Database.Database): void {
     ['ticker_meta', 'avg_dollar_volume', 'REAL'],
     // Price context (drawdown from 52-week high)
     ['ticker_meta', 'pct_from_52w_high', 'REAL'],
+    // Congressional trades from primary sources (House Clerk / Senate eFD)
+    ['politician_trades', 'source', 'TEXT'],
   ];
   for (const [table, column, def] of columns) {
     try {
@@ -473,6 +487,10 @@ export function runMigrations(database: Database.Database): void {
       /* already migrated — skip */
     }
   }
+  // Rows from the retired Capitol Trades chain carry no source. They name
+  // members differently and used a broken amount mapping, so they would count a
+  // member twice next to the primary-source rows. The PTR backfill replaces them.
+  database.exec(`DELETE FROM politician_trades WHERE source IS NULL`);
 
   // Labeled outcomes (training data) — additive, safe on existing DBs.
   database.exec(`
@@ -1220,16 +1238,17 @@ export function upsertPoliticianTrades(trades: PoliticianTrade[]): number {
   const stmt = getDb().prepare(
     `INSERT INTO politician_trades
        (politician, chamber, party, committee, ticker, transaction_type, amount_midpoint,
-        trade_date, disclosure_date, days_to_disclose, scraped_at)
+        trade_date, disclosure_date, days_to_disclose, scraped_at, source)
      VALUES
        (@politician, @chamber, @party, @committee, @ticker, @transaction_type, @amount_midpoint,
-        @trade_date, @disclosure_date, @days_to_disclose, @scraped_at)
+        @trade_date, @disclosure_date, @days_to_disclose, @scraped_at, @source)
      ON CONFLICT(politician, ticker, trade_date, transaction_type) DO UPDATE SET
        party = COALESCE(excluded.party, party),
        committee = COALESCE(excluded.committee, committee),
        amount_midpoint = excluded.amount_midpoint,
        disclosure_date = excluded.disclosure_date,
-       days_to_disclose = excluded.days_to_disclose`,
+       days_to_disclose = excluded.days_to_disclose,
+       source = excluded.source`,
   );
   // ON CONFLICT DO UPDATE reports a "change" for idempotent updates too, so
   // count genuine inserts by watching the AUTOINCREMENT rowid advance past the
@@ -1253,6 +1272,7 @@ export function upsertPoliticianTrades(trades: PoliticianTrade[]): number {
         disclosure_date: t.disclosureDate,
         days_to_disclose: t.daysToDisclose,
         scraped_at: t.scrapedAt,
+        source: t.source,
       });
       const rowid = Number(info.lastInsertRowid);
       if (info.changes > 0 && rowid > runningMax) {
@@ -1278,6 +1298,7 @@ interface PoliticianTradeRow {
   disclosure_date: string;
   days_to_disclose: number | null;
   scraped_at: string;
+  source: 'house' | 'senate';
 }
 
 function rowToPoliticianTrade(r: PoliticianTradeRow): PoliticianTrade {
@@ -1294,7 +1315,28 @@ function rowToPoliticianTrade(r: PoliticianTradeRow): PoliticianTrade {
     disclosureDate: r.disclosure_date,
     daysToDisclose: r.days_to_disclose,
     scrapedAt: r.scraped_at,
+    source: r.source,
   };
+}
+
+/** The subset of `reportIds` an earlier scrape already read. */
+export function getReadCongressReports(reportIds: string[]): Set<string> {
+  if (!reportIds.length) return new Set();
+  const rows = getDb()
+    .prepare(`SELECT report_id FROM congress_reports_read WHERE report_id IN (SELECT value FROM json_each(?))`)
+    .all(JSON.stringify(reportIds)) as { report_id: string }[];
+  return new Set(rows.map((r) => r.report_id));
+}
+
+export function markCongressReportsRead(reports: CongressReportRead[]): void {
+  const stmt = getDb().prepare(
+    `INSERT INTO congress_reports_read (report_id, chamber, filed_date, read_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(report_id) DO NOTHING`,
+  );
+  const now = new Date().toISOString();
+  getDb().transaction(() => {
+    for (const r of reports) stmt.run(r.reportId, r.chamber, r.filedDate, now);
+  })();
 }
 
 /** Politician trades for a ticker within the trailing window (default 90d). */
@@ -2084,6 +2126,8 @@ export function pruneOldData(retentionDays = 365): void {
   const edgarReadCutoff = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
   const tx = getDb().transaction(() => {
     getDb().prepare(`DELETE FROM edgar_filings_read WHERE filing_date < ?`).run(edgarReadCutoff);
+    // The congress ledger only has to outlive the 90-day report lookback.
+    getDb().prepare(`DELETE FROM congress_reports_read WHERE filed_date < ?`).run(flowCutoff);
     getDb().prepare(`DELETE FROM signals WHERE scraped_at < ?`).run(cutoff);
     getDb().prepare(`DELETE FROM scrape_log WHERE started_at < ?`).run(cutoff);
     getDb().prepare(`DELETE FROM insider_flow WHERE flow_date < ?`).run(flowCutoff);
