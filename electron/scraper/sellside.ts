@@ -128,7 +128,12 @@ async function scrapeSalesPage(context: BrowserContext, url: string): Promise<{ 
 const FORM144_ATOM =
   'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=144&company=&dateb=&owner=include&count=100&output=atom';
 const TICKER_MAP_URL = 'https://www.sec.gov/files/company_tickers.json';
-const SEC_UA = 'insider-whale-terminal/1.0 (marcel.rogls@gmail.com)';
+/**
+ * The one User-Agent for every SEC request (www.sec.gov, data.sec.gov). SEC
+ * fair access refuses undeclared tools with HTTP 403; the header must name the
+ * app and a contact address.
+ */
+export const SEC_USER_AGENT = 'insider-whale-terminal/1.0 (marcel.rogls@gmail.com)';
 
 const xml = new XMLParser({ ignoreAttributes: false, parseTagValue: false });
 
@@ -145,7 +150,7 @@ async function loadSecTickerFile(): Promise<{ map: Map<number, string>; names: M
   const names = new Map<string, string>();
   try {
     const res = await scopedFetch(TICKER_MAP_URL, {
-      headers: { 'User-Agent': SEC_UA },
+      headers: { 'User-Agent': SEC_USER_AGENT },
       signal: AbortSignal.timeout(20_000),
     });
     if (res.ok) {
@@ -207,7 +212,7 @@ export async function fetchEdgarForm144(reportIssue: (message: string) => void =
     const cikMap = await getCikTickerMap();
     if (cikMap.size === 0) throw new Error('SEC issuer map unavailable');
     const res = await scopedFetch(FORM144_ATOM, {
-      headers: { 'User-Agent': SEC_UA },
+      headers: { 'User-Agent': SEC_USER_AGENT },
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) throw new Error(`SEC Form 144 HTTP ${res.status}`);

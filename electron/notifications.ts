@@ -1,5 +1,6 @@
 import { Notification, BrowserWindow } from 'electron';
 import type { Signal, SourceHealthIssue, AlertHit, FilingEvent } from '../src/types';
+import { isActivistFiling } from '../src/types';
 
 /**
  * Tracks tickers we've already notified about so a desktop notification only
@@ -152,8 +153,8 @@ export function notifyScoreSurges(
  */
 export function notifyFilingEvents(events: FilingEvent[] | undefined, win?: BrowserWindow | null): void {
   if (!Notification.isSupported() || !events?.length) return;
-  const activist = events.filter((e) => e.type.startsWith('SC 13D'));
-  const passive = events.filter((e) => !e.type.startsWith('SC 13D'));
+  const activist = events.filter((e) => isActivistFiling(e.type));
+  const passive = events.filter((e) => !isActivistFiling(e.type));
   for (const e of activist.slice(0, MAX_INDIVIDUAL_NOTIFICATIONS)) {
     const n = new Notification({
       title: `⚡ ${e.type}: $${e.ticker}`,

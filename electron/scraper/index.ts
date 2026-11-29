@@ -61,11 +61,13 @@ import {
   upsertPoliticianTrades,
   getPoliticianTradesForTicker,
   getPoliticianTradeTickers,
+  getReadEdgarAccessions,
+  markEdgarFilingsRead,
 } from '../database';
 import { fetchInsiderTrackRecord } from './insiderHistory';
 import { loadMergedStorageState, sourceUnlocked, isLoggedIn } from '../auth';
 
-import { scrapeEdgar } from './edgar';
+import { scrapeEdgar, type EdgarFilingRead } from './edgar';
 import { scrapeOpenInsider } from './openinsider';
 import { scrapeFinviz, scrapeFinvizEarnings } from './finviz';
 import { scrapeSecForm4 } from './secform4';
@@ -141,8 +143,8 @@ async function scrapeCongressChain(
   throw new Error(`All congressional layers failed: ${layerErrors.join(' | ')}`);
 }
 
+/** `edgar` needs the run's read ledger and is added per run (runScrapeInner). */
 const INSIDER_SCRAPERS: Partial<Record<string, InsiderScraper>> = {
-  edgar: scrapeEdgar,
   openinsider: scrapeOpenInsider,
   finviz: scrapeFinviz,
   secform4: scrapeSecForm4,
@@ -722,6 +724,20 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
       console.warn('[scraper] SEC symbol registry unavailable — doubled-ticker repair disabled this run');
     }
 
+    // EDGAR reads only filings an earlier run has not read. This run's reads are
+    // recorded only after its trades are persisted (below); a timed-out EDGAR
+    // run's reads are dropped with its discarded trades.
+    const edgarReads: EdgarFilingRead[] = [];
+    const insiderScrapers: Partial<Record<string, InsiderScraper>> = {
+      ...INSIDER_SCRAPERS,
+      edgar: async (ctx, report = () => {}) => {
+        const run = await scrapeEdgar(ctx, report, getReadEdgarAccessions);
+        checkCancelled();
+        edgarReads.push(...run.read);
+        return run.trades;
+      },
+    };
+
     // Sources are independent (each opens its own page on the shared context,
     // different domains), so run a small pool instead of strictly sequential —
     // cuts wall-clock scrape time ~2–3×. Pushes are synchronous, so the shared
@@ -733,7 +749,7 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
       setStatus({ phase: `Scraping ${source.label}…`, currentSource: source.label });
       try {
         if (source.kind === 'insider') {
-          const fn = INSIDER_SCRAPERS[source.key];
+          const fn = insiderScrapers[source.key];
           if (!fn) {
             mainSourceCounts[source.key] = 0;
           } else {
@@ -805,6 +821,7 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
     let mergedTrades: RawInsiderTrade[] = allTrades;
     try {
       const newTrades = upsertInsiderTrades(allTrades);
+      markEdgarFilingsRead(edgarReads);
       const windowTrades = getRecentInsiderTrades(TRADE_WINDOW_DAYS);
       // Only canonical admissible versions may re-enter the pipeline. An empty
       // verified window must not reactivate unresolved live rows.

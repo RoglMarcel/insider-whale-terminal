@@ -1,30 +1,39 @@
 import { scopedFetch } from './cancellation';
 import type { BrowserContext } from 'playwright';
-import { utcInstantMs } from '../../src/lib/utcDate';
 import { XMLParser } from 'fast-xml-parser';
 import type { RawInsiderTrade } from '../../src/types';
 import { createRequestPacer, retryTransient, SourceHttpError } from './reliability';
 import { cleanText, isValidTicker, canonicalTicker } from './util';
+import { SEC_USER_AGENT } from './sellside';
+import { marketInstant } from '../marketSchedule';
 
 /**
- * SEC EDGAR — Form 4 straight from the authoritative source. Discovery via the
- * "current events" Atom feed (most recent Form 4 filings), then each filing's
- * primary XML document is parsed for structured roles, exact share/price
- * values, and the 10b5-1 plan checkbox — no aggregator HTML involved, so this
- * source is immune to the redesign/reformat breakages the scraped sites have.
+ * SEC EDGAR — Form 4 straight from the authoritative source.
  *
- * SEC fair-use etiquette: descriptive User-Agent with a contact address and
- * ≤ 10 requests/second (throttled well under that below).
+ * Discovery: EDGAR full-text search (efts.sec.gov) lists EVERY Form 4 / 4/A by
+ * file date — its totals equal the SEC daily form index (verified 2026-11-25:
+ * 530, 2026-11-27: 250). The "latest 100" Atom feed it replaces covered about
+ * 47 filings (~4 hours) per run out of ~530–650 per business day.
+ *
+ * Reading: one request per filing — the full submission `.txt` carries the
+ * exact acceptance time and the ownership XML (structured roles, exact
+ * share/price values, the 10b5-1 checkbox). Filings already read are skipped
+ * via the persisted read ledger, so each run reads only new filings, newest
+ * file date first; whatever the budget leaves is read by the next run.
+ *
+ * SEC fair access: declared User-Agent with a contact address and at most 10
+ * requests/second (paced below that).
  */
 
-const ATOM_URL =
-  'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&company=&dateb=&owner=only&count=100&output=atom';
-const SEC_UA = 'InsiderWhalePublicData/1.6.7';
-const FILING_LIMIT = 60;
+const EFTS_URL = 'https://efts.sec.gov/LATEST/search-index';
+/** Calendar days of file dates searched per run (today in New York first). */
+const LOOKBACK_DAYS = 7;
+const EFTS_PAGE_SIZE = 100; // fixed by EFTS
+const EFTS_MAX_WINDOW = 10_000; // from + size limit of the search index
 const CONCURRENCY = 4;
 const TOTAL_BUDGET_MS = 60_000;
 const FETCH_TIMEOUT_MS = 10_000;
-const pace = createRequestPacer(300); // one shared queue for all EDGAR workers
+const pace = createRequestPacer(150); // one shared queue for all EDGAR workers (~6.7 req/s)
 const xml = new XMLParser({ ignoreAttributes: false, parseTagValue: false });
 
 type ReadSec = (url: string) => Promise<string>;
@@ -36,7 +45,7 @@ function createSecReader(deadline: number): ReadSec {
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('EDGAR request budget exhausted');
     const res = await scopedFetch(url, {
-      headers: { 'User-Agent': SEC_UA, 'Accept-Encoding': 'gzip, deflate' },
+      headers: { 'User-Agent': SEC_USER_AGENT, 'Accept-Encoding': 'gzip, deflate' },
       signal: AbortSignal.timeout(Math.min(FETCH_TIMEOUT_MS, remaining)),
     });
     if (!res.ok) {
@@ -81,42 +90,83 @@ interface FilingRef {
   revisionAt?: string;
 }
 
-/** Parse the getcurrent Atom feed into unique filing references. */
-export function parseAtomFilings(atomText: string): FilingRef[] {
-  const doc = xml.parse(atomText);
-  if (!doc || !Object.prototype.hasOwnProperty.call(doc, 'feed')) throw new Error('EDGAR returned an invalid Atom feed');
-  const entries = asArray(doc.feed.entry);
-  const seen = new Set<string>();
-  const out: FilingRef[] = [];
-  let eligible = 0;
-  for (const entry of entries) {
-    // SEC's type=4 is a prefix search: 424B2/40-F also match. Only exact
-    // ownership forms belong here; filter before the filing budget/dedup.
-    const category = asArray<any>(entry?.category).find((c) => c?.['@_label'] === 'form type');
-    const form = String(category?.['@_term'] ?? /^([^ ]+)\s+-/.exec(String(entry?.title ?? ''))?.[1] ?? '').trim().toUpperCase();
-    if (!form) throw new Error('EDGAR feed entry has no form type');
-    if (form !== '4' && form !== '4/A') continue;
-    eligible++;
+/** One filing the read ledger records once its document was read and mapped. */
+export interface EdgarFilingRead {
+  accession: string; // with dashes
+  filingDate: string; // YYYY-MM-DD (EDGAR file date)
+}
 
-    const href: string = entry?.link?.['@_href'] ?? '';
-    const m = /Archives\/edgar\/data\/(\d+)\/.*?(\d{10}-\d{2}-\d{6})-index/.exec(href);
-    if (!m) continue;
-    const [, cik, accession] = m;
-    // Each filing appears once per associated filer (Issuer + Reporting person);
-    // dedupe by accession number.
-    if (seen.has(accession)) continue;
-    seen.add(accession);
-    const updated: string = typeof entry?.updated === 'string' ? entry.updated : '';
-    out.push({
+/** Returns the subset of `accessions` already read by an earlier run. */
+export type EdgarReadLookup = (accessions: string[]) => Set<string>;
+
+export interface EdgarScrapeResult {
+  trades: RawInsiderTrade[];
+  /** Filings read and mapped this run (with or without purchases). */
+  read: EdgarFilingRead[];
+}
+
+export interface EftsPage {
+  total: number;
+  filings: FilingRef[];
+}
+
+/** Parse one EDGAR full-text-search page (forms=4 covers 4 and 4/A). */
+export function parseEftsPage(json: unknown): EftsPage {
+  const hits = (json as { hits?: { total?: { value?: unknown }; hits?: unknown } })?.hits;
+  const total = hits?.total?.value;
+  if (typeof total !== 'number' || !Array.isArray(hits?.hits)) throw new Error('EDGAR full-text search returned an invalid page');
+  const filings: FilingRef[] = [];
+  for (const hit of hits.hits as { _source?: { adsh?: unknown; ciks?: unknown; file_date?: unknown; form?: unknown } }[]) {
+    const src = hit?._source;
+    const accession = String(src?.adsh ?? '');
+    const cik = String(Array.isArray(src?.ciks) ? src.ciks[0] ?? '' : '').replace(/^0+/, '');
+    const filingDate = String(src?.file_date ?? '');
+    const form = String(src?.form ?? '').toUpperCase();
+    if (!/^\d{10}-\d{2}-\d{6}$/.test(accession) || !/^\d+$/.test(cik) || !/^\d{4}-\d{2}-\d{2}$/.test(filingDate)) {
+      throw new Error(`EDGAR full-text search hit is unreadable: ${JSON.stringify(src).slice(0, 200)}`);
+    }
+    if (form !== '4' && form !== '4/A') continue;
+    filings.push({
       cik,
       accession,
-      indexUrl: href.startsWith('http') ? href : `https://www.sec.gov${href}`,
-      filingDate: /^\d{4}-\d{2}-\d{2}/.test(updated) ? updated.slice(0, 10) : undefined,
-      revisionAt: updated.includes('T') && utcInstantMs(updated) !== null ? updated : undefined,
+      indexUrl: `https://www.sec.gov/Archives/edgar/data/${cik}/${accession.replace(/-/g, '')}/${accession}-index.htm`,
+      filingDate,
     });
   }
-  if (eligible && !out.length) throw new Error('EDGAR feed contains no readable filing references');
-  return out;
+  return { total, filings };
+}
+
+/**
+ * Split a full submission `.txt` into its acceptance instant and ownership
+ * XML. EDGAR writes ACCEPTANCE-DATETIME as New York wall-clock time.
+ */
+export function parseSubmission(text: string): { acceptedAt: string; ownershipXml: string } {
+  const accepted = /<ACCEPTANCE-DATETIME>(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/.exec(text);
+  if (!accepted) throw new Error('EDGAR submission has no acceptance time');
+  const [, y, mo, d, h, mi, s] = accepted;
+  const acceptedAt = new Date(marketInstant(`${y}-${mo}-${d}`, `${h}:${mi}`).getTime() + Number(s) * 1000).toISOString();
+  const ownershipXml = [...text.matchAll(/<XML>([\s\S]*?)<\/XML>/g)].map((m) => m[1].trim()).find((doc) => doc.includes('<ownershipDocument'));
+  if (!ownershipXml) throw new Error('EDGAR filing has no readable ownership document');
+  return { acceptedAt, ownershipXml };
+}
+
+/** File dates to search, today in New York first. */
+export function lookbackDates(now: number, days = LOOKBACK_DAYS): string[] {
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  const base = Date.parse(`${today}T00:00:00Z`);
+  return Array.from({ length: days }, (_, i) => new Date(base - i * 86_400_000).toISOString().slice(0, 10));
+}
+
+/** Every Form 4 / 4/A filed on `day`, de-duplicated by accession. */
+async function discoverDay(read: ReadSec, day: string): Promise<FilingRef[]> {
+  const filings = new Map<string, FilingRef>();
+  for (let from = 0; ; from += EFTS_PAGE_SIZE) {
+    const page = parseEftsPage(JSON.parse(await read(`${EFTS_URL}?forms=4&dateRange=custom&startdt=${day}&enddt=${day}&from=${from}`)));
+    if (page.total > EFTS_MAX_WINDOW) throw new Error(`EDGAR full-text search lists ${page.total} filings on ${day}; more than the ${EFTS_MAX_WINDOW} it can page`);
+    for (const filing of page.filings) if (!filings.has(filing.accession)) filings.set(filing.accession, filing);
+    if (from + EFTS_PAGE_SIZE >= page.total) break;
+  }
+  return [...filings.values()];
 }
 
 /** Map one parsed ownershipDocument into trades (open-market purchases only). */
@@ -181,34 +231,36 @@ export function mapOwnershipDocument(doc: any, ref: FilingRef): RawInsiderTrade[
   return trades;
 }
 
-/** Locate + fetch a filing's primary Form 4 XML, then map it. */
+/** Fetch a filing's full submission and map its ownership document. */
 async function fetchFiling(ref: FilingRef, read: ReadSec): Promise<RawInsiderTrade[]> {
   const folder = `https://www.sec.gov/Archives/edgar/data/${ref.cik}/${ref.accession.replace(/-/g, '')}`;
-  const indexText = await read(`${folder}/index.json`);
-  const items = asArray<any>(JSON.parse(indexText)?.directory?.item);
-  const documents = items.filter((it) => typeof it?.name === 'string' && /^[^/]+\.xml$/i.test(it.name));
-  for (const item of documents) {
-    const doc = xml.parse(await read(`${folder}/${encodeURIComponent(item.name)}`));
-    if (doc?.ownershipDocument) return mapOwnershipDocument(doc, ref);
-  }
-  throw new Error('EDGAR filing has no readable ownership document');
+  const { acceptedAt, ownershipXml } = parseSubmission(await read(`${folder}/${ref.accession}.txt`));
+  const doc = xml.parse(ownershipXml);
+  if (!doc?.ownershipDocument) throw new Error('EDGAR filing has no readable ownership document');
+  return mapOwnershipDocument(doc, { ...ref, revisionAt: acceptedAt });
 }
 
 export async function scrapeEdgar(
   _context: BrowserContext,
-  reportIssue: (message: string) => void = (message) => console.warn(`[edgar] ${message}`),
-): Promise<RawInsiderTrade[]> {
+  reportIssue: (message: string) => void,
+  alreadyRead: EdgarReadLookup,
+): Promise<EdgarScrapeResult> {
   const deadline = Date.now() + TOTAL_BUDGET_MS;
   const read = createSecReader(deadline);
-  const discovered = parseAtomFilings(await read(ATOM_URL));
-  const filings = discovered.slice(0, FILING_LIMIT);
-  if (discovered.length > filings.length) reportIssue(`EDGAR discovery truncated: ${filings.length}/${discovered.length} filings scheduled`);
-  reportIssue('EDGAR current-feed coverage is bounded to the latest 100 feed entries; no complete-window claim');
-  if (!filings.length) return [];
+  const days = lookbackDates(Date.now());
+  const discovered: FilingRef[] = [];
+  for (const day of days) discovered.push(...(await discoverDay(read, day)));
+  const known = alreadyRead(discovered.map((f) => f.accession));
+  const filings = discovered.filter((f) => !known.has(f.accession));
+  const window = `${days[days.length - 1]}..${days[0]}`;
+  if (!filings.length) {
+    console.log(`[edgar] ${discovered.length} filings filed ${window}; all already read`);
+    return { trades: [], read: [] };
+  }
 
   const out: RawInsiderTrade[] = [];
+  const readNow: EdgarFilingRead[] = [];
   let next = 0;
-  let completed = 0;
   let failed = 0;
   let stopped = false;
   let lastError = '';
@@ -217,7 +269,7 @@ export async function scrapeEdgar(
       const ref = filings[next++];
       try {
         out.push(...(await fetchFiling(ref, read)));
-        completed++;
+        readNow.push({ accession: ref.accession, filingDate: ref.filingDate! });
       } catch (error) {
         failed++;
         lastError = error instanceof Error ? error.message : String(error);
@@ -226,12 +278,11 @@ export async function scrapeEdgar(
     }
   });
   await Promise.all(workers);
-  const skipped = filings.length - next;
-  console.log(`[edgar] ${completed}/${filings.length} filings read; ${out.length} purchases; ${failed} failed; ${skipped} deferred`);
-  if (failed || skipped) {
-    const message = `EDGAR coverage incomplete: ${completed}/${filings.length} filings read, ${failed} failed, ${skipped} deferred${lastError ? '; ' + lastError : ''}`;
-    if (!completed) throw new Error(message);
-    reportIssue(message);
-  }
-  return out;
+  const deferred = filings.length - next;
+  const summary = `${readNow.length}/${filings.length} new filings read (${discovered.length} filed ${window}), ${failed} failed, ${deferred} deferred to the next run`;
+  console.log(`[edgar] ${summary}; ${out.length} purchase rows`);
+  if (!readNow.length && failed) throw new Error(`EDGAR read no filings: ${summary}; ${lastError}`);
+  if (failed) reportIssue(`EDGAR coverage incomplete: ${summary}; ${lastError}`);
+  else if (deferred) reportIssue(`EDGAR backlog: ${summary}`);
+  return { trades: out, read: readNow };
 }
