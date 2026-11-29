@@ -142,7 +142,7 @@ console.log('\n— Congressional (politician) scoring —');
   const ymd2 = `${today2.getFullYear()}-${String(today2.getMonth() + 1).padStart(2, '0')}-${String(today2.getDate()).padStart(2, '0')}`;
   const pol = (name: string, type: 'buy' | 'sell', amt: number, committee?: string, dtd = 10): import('../src/types').PoliticianTrade => ({
     politician: name, chamber: 'House', party: 'Democrat', committee, ticker: 'TEST',
-    transactionType: type, amountMidpoint: amt, tradeDate: ymd2, disclosureDate: ymd2, daysToDisclose: dtd, scrapedAt: new Date().toISOString(),
+    transactionType: type, amountMidpoint: amt, tradeDate: ymd2, disclosureDate: ymd2, daysToDisclose: dtd, scrapedAt: new Date().toISOString(), source: 'house',
   });
   // Live mode: lone politician print is badge-only (score 0).
   check('lone buy live → 0 (badge only)', getPoliticianScore([pol('A B', 'buy', 750_000)]).score, 0);

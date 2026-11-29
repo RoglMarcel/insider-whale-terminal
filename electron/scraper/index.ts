@@ -63,6 +63,8 @@ import {
   getPoliticianTradeTickers,
   getReadEdgarAccessions,
   markEdgarFilingsRead,
+  getReadCongressReports,
+  markCongressReportsRead,
 } from '../database';
 import { fetchInsiderTrackRecord } from './insiderHistory';
 import { loadMergedStorageState, sourceUnlocked, isLoggedIn } from '../auth';
@@ -79,12 +81,9 @@ import { scrapeInsiderFinance } from './insiderfinance';
 import { scrapeMarketBeatOptions } from './marketbeatoptions';
 import { scrapeOpenInsiderSales, fetchEdgarForm144, getTickerNameMap, getRegisteredTickers, type InsiderFlowRow } from './sellside';
 import { fetchActivistFilings } from './activist';
-import {
-  scrapeCapitolTradesApi,
-  scrapeCapitolTradesPlaywright,
-  scrapeQuiverCongressEmbed,
-} from './capitoltrades';
-import { scrapeCongressWatchers } from './senatewatcher';
+import { CONGRESS_LOOKBACK_DAYS, type ChamberResult, type CongressReadLookup } from './congress';
+import { scrapeHouse } from './house';
+import { scrapeSenate } from './senate';
 import { fetchStockAnalysisStats, fetchDrawdown52w } from './stockstats';
 import { fetchFairValue } from './fairValue';
 import { calculateFairValue } from '../fairValue';
@@ -95,50 +94,19 @@ import { getAnalysisSnapshot } from '../analysisSnapshot';
 const SIDE_KEYS = SIDE_PIPELINE_SOURCES.map((s) => s.key);
 
 /**
- * Congressional data chain (hard-fails only if every layer fails):
- * 1) Capitol Trades BFF API
- * 2) Capitol Trades Playwright (+ network intercept) then Quiver HTML embed
- * 3) House/Senate STOCK Act watcher dumps (GitHub/jsDelivr mirrors)
+ * Congressional trades from the primary sources: House Clerk PTRs and Senate
+ * eFD PTRs, each read once (ledger). Fails only when both chambers fail; one
+ * chamber's failure is reported as an issue.
  */
-async function scrapeCongressChain(
-  context: BrowserContext,
-  reportIssue: (message: string) => void,
-): Promise<{ trades: PoliticianTrade[]; layer: string }> {
-  const layerErrors: string[] = [];
-
-  try {
-    const trades = await scrapeCapitolTradesApi(90, reportIssue);
-    if (trades.length) return { trades, layer: 'capitol-api' };
-    layerErrors.push('capitol-api: 0 rows');
-  } catch (e) {
-    layerErrors.push(`capitol-api: ${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  try {
-    const trades = await scrapeCapitolTradesPlaywright(context, 90);
-    if (trades.length) return { trades, layer: 'capitol-playwright' };
-    layerErrors.push('capitol-playwright: 0 rows');
-  } catch (e) {
-    layerErrors.push(`capitol-playwright: ${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  try {
-    const trades = await scrapeQuiverCongressEmbed(90);
-    if (trades.length) return { trades, layer: 'quiver-embed' };
-    layerErrors.push('quiver-embed: 0 rows');
-  } catch (e) {
-    layerErrors.push(`quiver-embed: ${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  try {
-    const trades = await scrapeCongressWatchers(reportIssue);
-    if (trades.length) return { trades, layer: 'house-senate-watchers' };
-    layerErrors.push('house-senate-watchers: 0 rows');
-  } catch (e) {
-    layerErrors.push(`house-senate-watchers: ${e instanceof Error ? e.message : String(e)}`);
-  }
-
-  throw new Error(`All congressional layers failed: ${layerErrors.join(' | ')}`);
+async function scrapeOfficialCongress(reportIssue: (message: string) => void, alreadyRead: CongressReadLookup): Promise<ChamberResult> {
+  const since = new Date(Date.now() - CONGRESS_LOOKBACK_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const chambers = [['House', scrapeHouse], ['Senate', scrapeSenate]] as const;
+  const results = await Promise.allSettled(chambers.map(([, scrape]) => scrape(since, reportIssue, alreadyRead)));
+  const failures = results.flatMap((r, i) => (r.status === 'rejected' ? [`${chambers[i][0]}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`] : []));
+  if (failures.length === chambers.length) throw new Error(`Both chambers failed: ${failures.join(' | ')}`);
+  failures.forEach(reportIssue);
+  const ok = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+  return { trades: ok.flatMap((r) => r.trades), read: ok.flatMap((r) => r.read), due: ok.reduce((n, r) => n + r.due, 0) };
 }
 
 /** `edgar` needs the run's read ledger and is added per run (runScrapeInner). */
@@ -677,8 +645,14 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
   const sideCounts: Record<string, number> = {
     sellside: 0,
     activist: 0,
-    capitoltrades: 0,
+    congress: 0,
   };
+  /**
+   * Ledger sources (EDGAR, congress) read each filing once. A run with nothing
+   * new to read made no observation, so it is left out of the breakdown that
+   * source health is computed from, instead of counting as an empty run.
+   */
+  const idleSources = new Set<string>();
   const mainSourceCounts: Record<string, number> = {};
   /**
    * Per-source data-quality counters for this run. A scraper that returns rows
@@ -730,6 +704,7 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
         const run = await scrapeEdgar(ctx, report, getReadEdgarAccessions);
         checkCancelled();
         edgarReads.push(...run.read);
+        if (run.due === 0) idleSources.add('edgar');
         return run.trades;
       },
     };
@@ -879,35 +854,37 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
     completed.push('activist');
     setStatus({ completedSources: [...completed] });
 
-    // Congressional trading — multi-layer chain (API → Playwright → Quiver → dumps).
-    // Hard failure only if every layer fails; then health sees -1 and errors[].
+    // Congressional trading — House Clerk + Senate eFD PTRs (primary sources).
+    // The breakdown counts reports read; many PTRs list only bonds or funds, so
+    // zero trades from a read report is normal, zero reports read is not.
     setStatus({ phase: 'Checking congressional trades…', currentSource: 'Congressional Trades' });
     try {
-      const congress = await withTimeout(() => scrapeCongressChain(context, message => { checkCancelled(); errors.push({ source: 'capitoltrades', message }); }), 120_000, null);
+      const congress = await withTimeout(() => scrapeOfficialCongress(message => { checkCancelled(); errors.push({ source: 'congress', message }); }, getReadCongressReports), 120_000, null);
       if (!congress) throw new Error('Congress collectors timed out');
-      const { trades: rawPoliticianTrades, layer } = congress;
       const { kept: politicianTrades, rejected: badPoliticianTickers, repaired } = sanitizeTickerRows(
-        rawPoliticianTrades,
+        congress.trades,
         registered.size ? isRegistered : undefined,
       );
-      const q = qualityFor('capitoltrades');
-      q.rows += rawPoliticianTrades.length;
+      const q = qualityFor('congress');
+      q.rows += congress.trades.length;
       q.badTicker += badPoliticianTickers.length;
       q.repairedTicker += repaired;
       newPoliticianTrades = upsertPoliticianTrades(politicianTrades);
-      sideCounts.capitoltrades = rawPoliticianTrades.length;
+      markCongressReportsRead(congress.read);
+      sideCounts.congress = congress.read.length;
+      if (congress.due === 0) idleSources.add('congress');
       console.log(
-        `[scraper] congressional trades via ${layer}: ${politicianTrades.length} scraped, ${newPoliticianTrades} new`,
+        `[scraper] congressional trades: ${congress.read.length}/${congress.due} new reports read, ${politicianTrades.length} trades, ${newPoliticianTrades} new`,
       );
     } catch (err) {
-      sideCounts.capitoltrades = -1;
+      sideCounts.congress = -1;
       errors.push({
-        source: 'capitoltrades',
+        source: 'congress',
         message: err instanceof Error ? err.message : String(err),
       });
-      console.error('[scraper] congressional trades FAILED all layers:', err);
+      console.error('[scraper] congressional trades FAILED:', err);
     }
-    completed.push('capitoltrades');
+    completed.push('congress');
     setStatus({ completedSources: [...completed] });
 
     // Assign discovery timestamp to currently scraped options
@@ -1366,10 +1343,12 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
   // counting only successful pushes (which hid timeouts as empty success).
   const sourceBreakdown: Record<string, number> = {};
   for (const src of enabled) {
+    if (idleSources.has(src.key)) continue;
     sourceBreakdown[src.key] =
       mainSourceCounts[src.key] !== undefined ? mainSourceCounts[src.key] : 0;
   }
   for (const key of SIDE_KEYS) {
+    if (idleSources.has(key)) continue;
     sourceBreakdown[key] = sideCounts[key] ?? 0;
   }
 

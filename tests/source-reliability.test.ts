@@ -144,7 +144,7 @@ describe('EDGAR discovery and reading', () => {
     const report = vi.fn();
     const result = scrapeEdgar(context, report, nothingRead);
     await vi.runAllTimersAsync();
-    expect(await result).toEqual({ trades: [], read: [{ accession: '0002166516-26-000001', filingDate: DAY }] });
+    expect(await result).toEqual({ trades: [], read: [{ accession: '0002166516-26-000001', filingDate: DAY }], due: 1 });
     expect(report).not.toHaveBeenCalled();
   });
 

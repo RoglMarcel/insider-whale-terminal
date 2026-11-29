@@ -191,6 +191,7 @@ function pol(
     disclosureDate: isoDaysAgo(Math.max(0, ageDays - daysToDisclose)),
     daysToDisclose,
     scrapedAt: new Date().toISOString(),
+    source: chamber === 'Senate' ? 'senate' : 'house',
   };
 }
 

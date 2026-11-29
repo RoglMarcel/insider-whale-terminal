@@ -44,6 +44,8 @@ export interface PoliticianTrade {
   disclosureDate: string; // YYYY-MM-DD
   daysToDisclose: number | null;
   scrapedAt: string;
+  /** Primary source of the filed report: House Clerk or Senate eFD. */
+  source: 'house' | 'senate';
 }
 
 /** Politician combo tiers — congressional buying aligned with other signals. */
@@ -1206,7 +1208,7 @@ export const SCRAPER_SOURCES: readonly SourceMeta[] = [
  * Sentinel: count < 0 means the pipeline hard-failed (vs 0 = ran, found nothing).
  */
 export const SIDE_PIPELINE_SOURCES: readonly { key: string; label: string }[] = [
-  { key: 'capitoltrades', label: 'Congressional Trades' },
+  { key: 'congress', label: 'Congressional Trades' },
   { key: 'sellside', label: 'Sell-side Flow' },
   { key: 'activist', label: '13D/13G Activist' },
 ] as const;
