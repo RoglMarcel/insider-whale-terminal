@@ -70,9 +70,7 @@ import { loadMergedStorageState, sourceUnlocked, isLoggedIn } from '../auth';
 import { scrapeEdgar, type EdgarFilingRead } from './edgar';
 import { scrapeOpenInsider } from './openinsider';
 import { scrapeFinviz, scrapeFinvizEarnings } from './finviz';
-import { scrapeSecForm4 } from './secform4';
 import { scrapeMarketBeat } from './marketbeat';
-import { scrapeInsiderMonitor } from './insidermonitor';
 import { scrapeQuiverQuant } from './quiverquant';
 import { scrapeCeoWatcher } from './ceowatcher';
 import { scrapeBarchart } from './barchart';
@@ -147,9 +145,7 @@ async function scrapeCongressChain(
 const INSIDER_SCRAPERS: Partial<Record<string, InsiderScraper>> = {
   openinsider: scrapeOpenInsider,
   finviz: scrapeFinviz,
-  secform4: scrapeSecForm4,
   marketbeat: scrapeMarketBeat,
-  insidermonitor: scrapeInsiderMonitor,
   quiverquant: scrapeQuiverQuant,
   ceowatcher: scrapeCeoWatcher,
 };

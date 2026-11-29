@@ -18,9 +18,7 @@ export type ScraperSource =
   | 'edgar'
   | 'openinsider'
   | 'finviz'
-  | 'secform4'
   | 'marketbeat'
-  | 'insidermonitor'
   | 'quiverquant'
   | 'ceowatcher'
   | 'barchart'
@@ -1193,9 +1191,7 @@ export const SCRAPER_SOURCES: readonly SourceMeta[] = [
   { key: 'edgar', label: 'SEC EDGAR', kind: 'insider', url: 'https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=4&owner=include&count=100' },
   { key: 'openinsider', label: 'OpenInsider', kind: 'insider', url: 'http://openinsider.com/latest-insider-purchases-25k' },
   { key: 'finviz', label: 'Finviz Insider', kind: 'insider', url: 'https://finviz.com/insidertrading.ashx' },
-  { key: 'secform4', label: 'SECForm4', kind: 'insider', url: 'https://www.secform4.com/all-buys' },
   { key: 'marketbeat', label: 'MarketBeat', kind: 'insider', url: 'https://www.marketbeat.com/insider-trades/' },
-  { key: 'insidermonitor', label: 'Insider Monitor', kind: 'insider', url: 'http://www.insider-monitor.com/insider_stock_purchases.html' },
   { key: 'quiverquant', label: 'Quiver Insiders', kind: 'insider', url: 'https://www.quiverquant.com/insiders/' },
   { key: 'ceowatcher', label: 'CEOWatcher (IG)', kind: 'insider', url: 'https://www.instagram.com/ceowatcher/' },
   { key: 'barchart', label: 'Barchart Options', kind: 'options', url: 'https://www.barchart.com/options/unusual-activity/stocks' },
@@ -1376,9 +1372,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     edgar: true,
     openinsider: true,
     finviz: true,
-    secform4: true,
     marketbeat: true,
-    insidermonitor: true,
     quiverquant: true,
     ceowatcher: true,
     barchart: true,

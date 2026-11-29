@@ -1857,7 +1857,6 @@ export function getNetInsiderFlow(ticker: string, days = 90): InsiderFlowSummary
 const TRADE_SOURCE_RANK: Record<string, number> = {
   edgar: 0,
   openinsider: 1,
-  secform4: 2,
   // Curated/editorial feeds report rounded amounts and no transaction date, so
   // they must never overwrite a stored payload from a per-filing exact source.
   ceowatcher: 9,

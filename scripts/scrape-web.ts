@@ -30,13 +30,11 @@ import { fetchVix } from '../electron/vix';
 import { writePortfolioJson } from '../electron/portfolio';
 import { DEFAULT_SETTINGS, SCRAPER_SOURCES, type AppSettings, type ScraperSource } from '../src/types';
 
-// Only robust, browser-optional sources by default. secform4/openinsider/
-// insidermonitor are static HTML; edgar is authoritative XML over fetch.
+// Only robust, browser-optional sources by default. openinsider is static
+// HTML; edgar is authoritative XML over fetch.
 const WEB_SOURCES: Record<ScraperSource, boolean> = {
   edgar: true,
   openinsider: true,
-  insidermonitor: true,
-  secform4: true,
   // Off by default — Cloudflare / JS-render / login make these unreliable from
   // a CI datacenter IP. Re-enable individually after testing (see tutorial §6).
   finviz: false,

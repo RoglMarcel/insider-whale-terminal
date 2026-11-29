@@ -26,7 +26,7 @@ export function extractTickerFromText(text: string): string {
 /**
  * Map a generic insider-trade HTML table into normalized RawInsiderTrade[].
  * Columns are matched by fuzzy header alias, so this handles the slightly
- * different layouts of openinsider / finviz / secform4 / marketbeat.
+ * different layouts of openinsider / finviz / marketbeat.
  */
 export function mapInsiderTable(
   table: ExtractedTable,
@@ -62,24 +62,6 @@ export function mapInsiderTable(
     // empty and classifies as Unknown (modifier 0).
     let transactionType = cleanText(cell(row, idx.type));
     let tradeDateVal = cell(row, idx.tradeDate);
-
-    // SECForm4 special parsing for merged cells
-    if (source === 'secform4') {
-      const dateCell = cell(row, idx.tradeDate);
-      const dateParts = dateCell.split('\n').map(s => s.trim()).filter(Boolean);
-      tradeDateVal = dateParts[0] || '';
-      const typePart = dateParts[1] || '';
-      // Pass the raw type text through — binarizing everything non-sale to 'P'
-      // scored grants/exercises as full-strength open-market buys; the shared
-      // classifyTransaction handles the descriptive strings correctly. An empty
-      // cell stays empty (Unknown), it is not assumed to be a purchase.
-      transactionType = typePart;
-
-      const insiderCell = cell(row, idx.insider);
-      const insiderParts = insiderCell.split('\n').map(s => s.trim()).filter(Boolean);
-      insiderName = insiderParts[0] || 'Unknown';
-      role = insiderParts.slice(1).join(' ');
-    }
 
     // MarketBeat special parsing for merged cells
     if (source === 'marketbeat') {
