@@ -3,7 +3,8 @@ import { calculateFairValue } from '../electron/fairValue';
 import { upgradeFairValue } from '../src/lib/fairValueDisplay';
 import { earliestEntryDate } from '../src/lib/portfolio-rules';
 import { AsyncCache } from '../src/lib/asyncCache';
-import { peerInputs } from '../src/lib/valuationPeers';
+import { peerInputs, peerUniverse } from '../src/lib/valuationPeers';
+import { valueWithPeers } from '../electron/valuationEnrichment';
 import { reduceSoftwareUpdate } from '../src/types/softwareUpdate';
 import { parseSecAnnual } from '../electron/scraper/secFundamentals';
 import { scoreTicker } from '../electron/scoring';
@@ -75,6 +76,37 @@ describe('valuation integrity regressions', () => {
     const desktop=calculateFairValue({...raw,...peerInputs('TEST','Software',stocks,results,now,'USD')},now);
     expect(desktop).toEqual(catalogue);expect(upgradeFairValue(catalogue,now)).toEqual(catalogue);
     results.A.valuation.currency='EUR';expect(peerInputs('TEST','Software',stocks,results,now,'USD').peerPE).toBeUndefined();
+  });
+  it('recalculates a saved result without repeating its own statements',()=>{
+    let r=calculateFairValue({},now,['stockanalysis: HTTP 404']);
+    const first=r.warnings;
+    for(let run=0;run<5;run++)r=calculateFairValue(r.inputs,now,r.warnings);
+    expect(r.warnings).toEqual(first);
+    const valued=calculateFairValue(data({eps:5,price:50}),now,r.warnings);
+    expect(valued.warnings.join(' ')).not.toContain('No positive earnings');
+  });
+  it('withholds share-dependent models when the share count is not the quoted unit',()=>{
+    // TSM, 4 October 2026: five ordinary shares per ADR; published fair value $53.30 at a $472.78 quote.
+    const adr=data({price:392.58,marketCap:2.04e12,shares:25.93e9,eps:11.99,fcfProxyPerShare:1.39,bookPerShare:6.2,epsGrowth:.25});
+    const r=calculateFairValue(adr,now);
+    expect(r.models.find(m=>m.name==='DCF-FCFE')?.value).toBeNull();
+    expect(r.inputs.shares).toBeUndefined();expect(r.inputs.bookPerShare).toBeUndefined();
+    expect(r.fairValue).toBeCloseTo(11.99*(8.5+2*10));
+    expect(r.warnings.join(' ')).toContain('Share count does not match the quoted listing');
+    const ordinary=calculateFairValue(data({price:78.5,marketCap:2.04e12,shares:25.93e9,eps:2.4,fcfProxyPerShare:1.39,epsGrowth:.25}),now);
+    expect(ordinary.models.find(m=>m.name==='DCF-FCFE')?.value).toBeGreaterThan(0);
+  });
+  it('gives the same benchmarks from the compact peer file and replaces the earlier peer note',()=>{
+    const stocks=['TEST','A','B','C','D','E'].map(ticker=>({ticker,industry:'Software',name:ticker,marketCap:1}));
+    const results=Object.fromEntries(stocks.map(s=>[s.ticker,{ticker:s.ticker,valuation:calculateFairValue(data({pe:12,price:20,eps:2}),now)}]));
+    const universe=peerUniverse(stocks,results);
+    expect(peerInputs('TEST','Software',universe.stocks,universe.results,now,'USD')).toEqual(peerInputs('TEST','Software',stocks,results,now,'USD'));
+    expect(JSON.stringify(universe)).not.toContain('warnings');
+    const none=valueWithPeers('TEST',data({eps:5,price:50}),{stocks:[],results:{}},now,[],'USD');
+    expect(none.warnings.join(' ')).toContain('No suitable current industry benchmarks');
+    const withPeers=valueWithPeers('TEST',none.inputs,universe,now,none.warnings,'USD');
+    expect(withPeers.inputs.peerPE.value).toBe(12);
+    expect(withPeers.warnings.join(' ')).not.toContain('No suitable current industry benchmarks');
   });
   it('retries cache failures, deduplicates success, expires and invalidates',async()=>{
     let time=0,calls=0;const cache=new AsyncCache<number>(10,2,()=>time);

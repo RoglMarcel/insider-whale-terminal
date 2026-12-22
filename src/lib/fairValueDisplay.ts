@@ -7,7 +7,7 @@ export function upgradeFairValue(value: FairValueResult, now=Date.now()): FairVa
   const inputs=value.inputs&&typeof value.inputs==='object'?value.inputs:{};
   let next:FairValueResult;
   if(value.methodology!==4 && Object.keys(inputs).length) {
-    next=calculateFairValue(inputs,Date.parse(value.calculatedAt),warnings.filter(w=>!w.startsWith('Model corridor is')),value.currency||'USD');
+    next=calculateFairValue(inputs,Date.parse(value.calculatedAt),warnings,value.currency||'USD');
   } else {
     const positive=(n:unknown):number|null=>typeof n==='number'&&Number.isFinite(n)&&n>0?n:null;
     const level=[1,2,3].includes(value.level)?value.level:1;

@@ -1,12 +1,18 @@
-import { classifyTransaction, normalizeInsiderName, type RawInsiderTrade } from '../types';
+import { classifyTransaction, type RawInsiderTrade } from '../types';
+import { buyerKeys } from './buyers';
 import { admissibleTrade } from './tradeEligibility';
 import { sanitizeTradeAmounts } from '../../electron/scraper/util';
 
 /** Display activity separately from the purchase-only conviction score. */
 export function summarizeInsiderTrades(trades: RawInsiderTrade[], now = Date.now(), days?: number) {
-  const rows = trades.filter(t => admissibleTrade(t, days, now)).flatMap(t => {
+  const keys = buyerKeys(trades);
+  const people = new Set<string>();
+  const rows = trades.flatMap((t, i) => {
+    if (!admissibleTrade(t, days, now)) return [];
     const amounts = sanitizeTradeAmounts(t.shares, t.price, t.value);
-    return amounts ? [{ ...t, ...amounts }] : [];
+    if (!amounts) return [];
+    if (keys[i]) people.add(keys[i]);
+    return [{ ...t, ...amounts }];
   });
   const buys = rows.filter(t => classifyTransaction(t.transactionType).modifier > 0);
   const sales = rows.filter(t => /sale/i.test(classifyTransaction(t.transactionType).label)
@@ -20,7 +26,7 @@ export function summarizeInsiderTrades(trades: RawInsiderTrade[], now = Date.now
   const latest = [...rows].sort((a, b) => b.tradeDate.localeCompare(a.tradeDate))[0];
   const display = buys.length ? buys : sales.length ? sales : rows;
   return {
-    count: new Set(rows.map(t => normalizeInsiderName(t.insiderName)).filter(Boolean)).size,
+    count: people.size,
     buys: volume(buys), sells: volume(sales),
     buyPrice: average(buys), salePrice: average(sales),
     saleOnly: buys.length === 0 && sales.length > 0,
