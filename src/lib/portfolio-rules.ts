@@ -57,12 +57,31 @@ export function earliestEntryDate(seenAt:string,closeUtcHour?:number):string {
   const text=String(seenAt).trim();
   const date=/^(\d{4}-\d{2}-\d{2})/.exec(text)?.[1];
   if(!date)return '9999-12-31';
-  if(text.length===10)return date;
+  const calendarTime=Date.parse(`${date}T00:00:00Z`);
+  if(!Number.isFinite(calendarTime)||new Date(calendarTime).toISOString().slice(0,10)!==date)return '9999-12-31';
+  // Unknown observation time cannot establish availability before that close.
+  if(text.length===10)return addDaysYmd(date,1);
   const timestamp=Date.parse(text.includes('T')?(/(?:Z|[+-]\d{2}:?\d{2})$/.test(text)?text:text+'Z'):text.replace(' ','T')+'Z');
   if(!Number.isFinite(timestamp))return '9999-12-31';
   const utcDate=new Date(timestamp).toISOString().slice(0,10);
   const close=closeUtcHour==null?usSessionCloseUtc(utcDate):Date.parse(utcDate+'T00:00:00Z')+closeUtcHour*3600000;
   return timestamp>=close?addDaysYmd(utcDate,1):utcDate;
+}
+
+/**
+ * The day an observed signal is measured from: the first close the sighting
+ * could still trade, and never earlier than the trade or filing it reports.
+ *
+ * The portfolio, the outcome labels and the in-app performance report all
+ * measure from this one date. The labels and the report used to take the
+ * sighting's calendar date instead, so a signal first seen after the close was
+ * priced at that day's close, which had already happened: 172 of 8,133 stored
+ * label candidates, e.g. ACCS seen 2026-08-18T20:56Z (16:56 New York time)
+ * and labeled from the 16:00 close.
+ */
+export function signalEntryDate(tradeDate: string | null | undefined, filingDate: string | null | undefined, sightedAt: string): string {
+  const day = (v: string | null | undefined): string => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : '');
+  return [day(tradeDate), day(filingDate), earliestEntryDate(sightedAt)].sort().at(-1)!;
 }
 
 // ── Trading mechanics ──
@@ -83,6 +102,14 @@ const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.m
  */
 const BARRIER_EPS = 1e-9;
 
+/** One trigger formula for decisions and displayed distances. */
+export function trailingTrigger(ctx: ExitContext, config: PortfolioConfig): number | null {
+  const b = resolveBarriers(config, ctx.sigmaDaily);
+  if (ctx.highWaterClose / ctx.entryPrice - 1 < b.trailArm - BARRIER_EPS) return null;
+  return Math.max(ctx.highWaterClose * (1 - b.trailDistance),
+    config.profitFloor == null ? 0 : ctx.entryPrice * (1 + config.profitFloor));
+}
+
 export interface PositionSizing {
   targetWeight: number;
   value: number;
@@ -98,7 +125,7 @@ export function positionSize(
   equity: number,
   config: PortfolioConfig = DEFAULT_PORTFOLIO_CONFIG,
 ): PositionSizing {
-  if (!(score >= config.entryScore)) return { targetWeight: 0, value: 0 };
+  if (!(config.entryScoreStrict ? score > config.entryScore : score >= config.entryScore)) return { targetWeight: 0, value: 0 };
   const scoreFactor = 1 + (score - config.entryScore) / config.scoreSpan;
   const targetWeight = clamp(config.baseWeight * scoreFactor, config.minWeight, config.maxWeight);
   return { targetWeight, value: Math.max(0, equity) * targetWeight };
@@ -208,9 +235,8 @@ export function resolveBarriers(
  * Triple barrier + trailing stop, evaluated on adjusted CLOSES only.
  *
  * Intraday highs and lows are deliberately not used: a stop filled at a day's
- * low you could never have traded is fiction. When two barriers break on the
- * same day the most pessimistic one wins (stop before trailing before target),
- * because a single daily bar cannot say which came first.
+ * low you could never have traded is fiction. Precedence at the observed close
+ * is stop, trailing, target, time. This does not infer intraday ordering.
  *
  * A `null` stop or target is genuinely ABSENT, not "very far away". The shipped
  * book runs with no take-profit at all, and encoding that as 999% would put a
@@ -220,12 +246,12 @@ export function evaluateExit(
   ctx: ExitContext,
   config: PortfolioConfig = DEFAULT_PORTFOLIO_CONFIG,
 ): PortfolioExitReason | null {
+  if (![ctx.close, ctx.entryPrice, ctx.highWaterClose].every(p => Number.isFinite(p) && p > 0)) return null;
   const b = resolveBarriers(config, ctx.sigmaDaily);
   const pnl = ctx.close / ctx.entryPrice - 1;
   if (b.stopLoss != null && pnl <= -b.stopLoss + BARRIER_EPS) return 'stop_loss';
-  const peakPnl = ctx.highWaterClose / ctx.entryPrice - 1;
-  const trailLevel = ctx.highWaterClose * (1 - b.trailDistance);
-  if (peakPnl >= b.trailArm - BARRIER_EPS && ctx.close <= trailLevel * (1 + BARRIER_EPS)) {
+  const trailLevel = trailingTrigger(ctx, config);
+  if (trailLevel != null && ctx.close <= trailLevel * (1 + BARRIER_EPS)) {
     return 'trailing';
   }
   if (b.takeProfit != null && pnl >= b.takeProfit - BARRIER_EPS) return 'take_profit';
@@ -255,10 +281,11 @@ export function nearestBarrier(
   if (b.takeProfit != null) {
     cands.push({ reason: 'take_profit', distance: (ctx.entryPrice * (1 + b.takeProfit)) / ctx.close - 1 });
   }
-  if (ctx.highWaterClose / ctx.entryPrice - 1 >= b.trailArm - BARRIER_EPS) {
+  const trailLevel = trailingTrigger(ctx, config);
+  if (trailLevel != null) {
     cands.push({
       reason: 'trailing',
-      distance: (ctx.highWaterClose * (1 - b.trailDistance)) / ctx.close - 1,
+      distance: trailLevel / ctx.close - 1,
     });
   }
   cands.sort((x, y) => Math.abs(x.distance) - Math.abs(y.distance));
@@ -280,6 +307,7 @@ export interface PortfolioSimInput {
 }
 
 export interface PortfolioSimResult {
+  pendingExits?: Record<string, PortfolioExitReason>;
   equity: PortfolioEquityPoint[];
   /** Every position the run opened; still-open ones have `exitDate === null`. */
   positions: PortfolioPosition[];
@@ -309,6 +337,7 @@ interface LivePosition {
   entrySigmaDaily: number | null;
   /** Consecutive trading days without a fresh close. */
   staleDays: number;
+  pendingExit?: PortfolioExitReason;
 }
 
 interface Book {
@@ -321,19 +350,19 @@ interface Book {
   nextId: number;
 }
 
-function newBook(policy: PortfolioCashPolicy, startingCash: number, spyOpen: number, slipBps: number): Book {
-  // Under the `spy` policy the book is fully invested in the index from day one,
-  // and pays the same entry slippage the benchmark pays.
-  const spyShares = policy === 'spy' ? startingCash / applySlippage(spyOpen, 'buy', slipBps) : 0;
-  return {
-    policy,
-    cash: policy === 'spy' ? 0 : startingCash,
-    spyShares,
-    open: [],
-    closed: [],
-    cooldown: new Map(),
-    nextId: 1,
-  };
+function newBook(policy: PortfolioCashPolicy, startingCash: number): Book {
+  // Every book opens in CASH. Under the `spy` policy the first day's `parkCash`
+  // puts whatever the opening-day entries left over into the index, at that same
+  // close and with the entry slippage the benchmark pays — so on day one the
+  // book and the benchmark both hold the committed capital less one side.
+  //
+  // The book used to be parked in SPY before the first day ran. An entry on
+  // opening day then sold index shares it had bought at the very same close: a
+  // round trip nobody would trade, costing two extra sides of slippage on that
+  // position. The stored book opened at $9,993.92 against a benchmark of
+  // $9,995.00 for exactly that reason ($1,080.68 bought on day one × 10 bps),
+  // while its own idle-cash twin paid the single side.
+  return { policy, cash: startingCash, spyShares: 0, open: [], closed: [], cooldown: new Map(), nextId: 1 };
 }
 
 const positionsValue = (b: Book): number => b.open.reduce((s, p) => s + p.shares * p.lastPrice, 0);
@@ -378,7 +407,7 @@ export function firstTradableDay(
   for (const d of tradingDays) {
     if (d < from) continue;
     if (diffDaysYmd(from, d) > maxSearchDays) return null;
-    if (series[d] != null) return d;
+    if (Number.isFinite(series[d]) && series[d] > 0) return d;
   }
   return null;
 }
@@ -391,7 +420,7 @@ export function simulatePortfolio(input: PortfolioSimInput): PortfolioSimResult 
   // against, and a rule this load-bearing should not depend on a caller
   // remembering to pre-filter its input.
   const inception = cfg.inceptionDate;
-  const days = [...input.tradingDays].sort().filter((d) => !inception || d >= inception);
+  const days = [...new Set(input.tradingDays)].sort().filter((d) => !inception || d >= inception);
   const equity: PortfolioEquityPoint[] = [];
   const events: PortfolioEvent[] = [];
   const untradable = new Set<string>();
@@ -406,7 +435,7 @@ export function simulatePortfolio(input: PortfolioSimInput): PortfolioSimResult 
   for (const c of [...input.candidates].sort(
     (a, b) => a.earliestDate.localeCompare(b.earliestDate) || b.score - a.score || a.ticker.localeCompare(b.ticker),
   )) {
-    if (c.score < cfg.entryScore) continue;
+    if (cfg.entryScoreStrict ? c.score <= cfg.entryScore : c.score < cfg.entryScore) continue;
     // A signal from before inception is DROPPED, not deferred. Resolving it
     // forward would buy a seven-week-old sighting on opening day at a price
     // that already moved — the one thing `earliestEntryDate` exists to prevent.
@@ -442,11 +471,11 @@ export function simulatePortfolio(input: PortfolioSimInput): PortfolioSimResult 
   const spyStart = input.spy[days[0]];
   if (!(spyStart > 0)) return { equity, positions: [], events, untradable: [...untradable] };
 
-  const active = newBook(cfg.cashPolicy, cfg.startingCash, spyStart, slip);
+  const active = newBook(cfg.cashPolicy, cfg.startingCash);
   // The comparison book always runs the `idle` policy. When that IS the active
   // policy the two are the same object, so `equityIdle` equals `equity` instead
   // of drifting from a second, pointlessly re-simulated run.
-  const idle = cfg.cashPolicy === 'idle' ? active : newBook('idle', cfg.startingCash, spyStart, slip);
+  const idle = cfg.cashPolicy === 'idle' ? active : newBook('idle', cfg.startingCash);
 
   // Benchmark: buy & hold, same day, same capital, same entry slippage.
   const benchShares = cfg.startingCash / applySlippage(spyStart, 'buy', slip);
@@ -502,14 +531,15 @@ export function simulatePortfolio(input: PortfolioSimInput): PortfolioSimResult 
   // A ticker that failed once but traded on another day is NOT untradable.
   for (const key of seen.keys()) untradable.delete(key.split("|")[0]);
 
-  return { equity, positions, events, untradable: [...untradable].sort() };
+  return { equity, positions, events, untradable: [...untradable].sort(),
+    pendingExits: Object.fromEntries(active.open.filter(p => p.pendingExit).map(p => [p.ticker,p.pendingExit!])) };
 
   // ── one day, one book ──
   function stepBook(b: Book, d: string, spyPx: number, record: boolean): void {
     // 1. Mark to market. A missing close is carried forward, not guessed.
     for (const p of b.open) {
       const px = input.prices[p.ticker]?.[d];
-      if (px != null && px > 0) {
+      if (px != null && Number.isFinite(px) && px > 0) {
         p.lastPrice = px;
         p.staleDays = 0;
         if (px > p.highWaterClose) p.highWaterClose = px;
@@ -534,6 +564,10 @@ export function simulatePortfolio(input: PortfolioSimInput): PortfolioSimResult 
         });
       }
       if (p.staleDays === 0) {
+        if (p.pendingExit) {
+          closePosition(b, p, d, spyPx, p.pendingExit, record);
+          continue;
+        }
         reason = evaluateExit(
           {
             entryPrice: p.entryPrice,
@@ -546,6 +580,10 @@ export function simulatePortfolio(input: PortfolioSimInput): PortfolioSimResult 
         );
       }
       if (!reason) continue;
+      if (cfg.exitExecution === 'next_close') {
+        p.pendingExit = reason;
+        continue;
+      }
       closePosition(b, p, d, spyPx, reason, record);
     }
 

@@ -1,6 +1,8 @@
 import { summarizeInsiderTrades, mergeInsiderSaleVolume } from '../src/lib/insider-summary';
 import { utcInstantMs } from '../src/lib/utcDate';
 import { BACKTEST_SCHEMA } from './backtestSchema';
+import { PRICE_CACHE_SCHEMA, storePriceVintage, type PriceVintage } from './priceCache';
+import type { PortfolioState, PortfolioExitReason } from '../src/types';
 import { captureDecision, recordBacktestBook, recordBacktestClosures, analyzePendingBacktests } from './backtest';
 import type { DecisionContext } from '../src/types/backtest';
 import { tickerIssue, resolvedTicker } from '../src/lib/ticker-quality';
@@ -8,7 +10,8 @@ import Database from 'better-sqlite3';
 import { tradeFingerprint, selectTradeRevisions } from './tradeRevisions';
 import { dedupTrades } from './tradeDedup';
 import { admissibleTrade } from '../src/lib/tradeEligibility';
-import { eventDate } from '../src/lib/utcDate';
+import { eventDate, withoutZone } from '../src/lib/utcDate';
+import { signalEntryDate } from '../src/lib/portfolio-rules';
 import type { EdgarFilingRead } from './scraper/edgar';
 import type { CongressReportRead } from './scraper/congress';
 import fs from 'node:fs';
@@ -39,6 +42,7 @@ import {
   type PortfolioPosition,
   DEFAULT_PORTFOLIO_CONFIG,
   PORTFOLIO_CONFIG_VERSION,
+  PORTFOLIO_SELECTED_EXIT_POLICY,
   PORTFOLIO_SUPERSEDED_DEFAULTS,
   DEFAULT_SETTINGS,
   filterSignals,
@@ -102,6 +106,7 @@ function backupDatabaseBeforeMigration(dbPath: string): void {
  * appear there.
  */
 export const PORTFOLIO_SCHEMA = `
+${PRICE_CACHE_SCHEMA}
 CREATE TABLE IF NOT EXISTS ticker_quarantine (
  ticker TEXT PRIMARY KEY, reason TEXT NOT NULL, first_seen TEXT NOT NULL, last_seen TEXT NOT NULL
 );
@@ -393,7 +398,7 @@ CREATE TABLE IF NOT EXISTS ticker_meta (
 -- grows on its own with every scheduled scrape.
 CREATE TABLE IF NOT EXISTS signal_outcomes (
   ticker TEXT NOT NULL,
-  entry_date TEXT NOT NULL,      -- YYYY-MM-DD, max(trade, filing, first-seen)
+  entry_date TEXT NOT NULL,      -- YYYY-MM-DD, signalEntryDate(): first close the sighting could trade
   horizon INTEGER NOT NULL,      -- calendar days forward (5 … 180; see label-outcomes.ts)
   entry_price REAL,
   exit_price REAL,
@@ -539,6 +544,62 @@ export function runMigrations(database: Database.Database): void {
   database.exec(BACKTEST_SCHEMA);
 }
 
+/**
+ * Outcome labels measured across a provider price series later shown to be
+ * corrupt, with the evidence. Labels are additive across machines (a device
+ * that still holds a row imports it again), so the correction runs on every
+ * open rather than once. Each set is archived in `portfolio_revisions` before
+ * its first removal. Only labels computed before `computedBefore` match: a
+ * label recomputed afterwards passed the outcome window's price screen
+ * (`windowDiscontinuity`) and stays.
+ *
+ * YYAI: the 2026-07-10 entry is 8.11 in the labels computed 2026-08-23 and
+ * 162.20 in the one computed 2026-09-09 (×20, a half-applied 1-for-20 split);
+ * one fetch ran 8.11 → 182.20 → 0.17 in 20 days. The 5-day labels end before
+ * the jump and stay.
+ */
+const CORRUPT_OUTCOME_LABELS: readonly { ticker: string; entryDates: readonly string[]; minHorizon: number; computedBefore: string }[] = [
+  { ticker: 'YYAI', entryDates: ['2026-07-10', '2026-07-11'], minHorizon: 10, computedBefore: '2026-11-17' },
+];
+
+function removeCorruptOutcomeLabels(database: Database.Database): void {
+  for (const c of CORRUPT_OUTCOME_LABELS) {
+    const where = `ticker = ? AND entry_date IN (${c.entryDates.map(() => '?').join(',')}) AND horizon >= ? AND computed_at < ?`;
+    const args = [c.ticker, ...c.entryDates, c.minHorizon, c.computedBefore];
+    database.transaction(() => {
+      const rows = database.prepare(`SELECT * FROM signal_outcomes WHERE ${where} ORDER BY entry_date, horizon`).all(...args);
+      if (!rows.length) return;
+      database.prepare(`INSERT OR IGNORE INTO portfolio_revisions(reason, saved_at, state_json) VALUES (?, ?, ?)`)
+        .run(`corrupt-outcome-labels:${c.ticker}:${c.entryDates.join(',')}`, new Date().toISOString(), JSON.stringify(rows));
+      const removed = database.prepare(`DELETE FROM signal_outcomes WHERE ${where}`).run(...args).changes;
+      console.log(`[db] removed ${removed} outcome label(s) measured on a corrupt ${c.ticker} price series (archived)`);
+    })();
+  }
+}
+
+/**
+ * EDGAR rows stored before the parser dropped the filing's time zone carry dates
+ * like "2026-12-16-05:00". They failed date validation and still suppressed
+ * OpenInsider's copy of the same filing, so the purchase vanished from scoring
+ * (COSM, TRAD, CELZ, SCWO, VNRX). Those filings are marked as read and are never
+ * parsed again, so the stored rows are corrected here.
+ */
+function repairZonedTradeDates(database: Database.Database): void {
+  const rows = database.prepare(`SELECT rowid AS id, payload FROM insider_trades WHERE source = 'edgar' AND length(trade_date) > 10`)
+    .all() as { id: number; payload: string }[];
+  if (!rows.length) return;
+  const update = database.prepare(`UPDATE OR REPLACE insider_trades SET insider_key = ?, trade_date = ?, payload = ? WHERE rowid = ?`);
+  database.transaction(() => {
+    for (const row of rows) {
+      const stored = JSON.parse(row.payload) as RawInsiderTrade;
+      const tradeDate = withoutZone(stored.tradeDate);
+      const trade: RawInsiderTrade = { ...stored, tradeDate, dateStatus: eventDate(tradeDate).state };
+      update.run(`version:${tradeFingerprint(trade)}`, tradeDate, JSON.stringify(trade), row.id);
+    }
+  })();
+  console.log(`[db] corrected ${rows.length} EDGAR trade date(s) stored with a time zone`);
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Lifecycle
 // ──────────────────────────────────────────────────────────────────────────
@@ -565,6 +626,8 @@ export function initDatabase(dbPath: string, opts?: { readonly?: boolean }): Dat
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA);
   runMigrations(db);
+  removeCorruptOutcomeLabels(db);
+  repairZonedTradeDates(db);
   quarantineLegacyTickers();
   // Seed the trade window from signal history the first time `insider_trades`
   // exists, so the first run after this lands isn't scored against an empty
@@ -1030,10 +1093,17 @@ function rowToTrackRecord(row: TrackRecordRow): InsiderTrackRecord {
   };
 }
 
+/**
+ * Bumped when the way a record is computed changes; older rows stay on file but
+ * never feed the score again until they are refetched.
+ * 1: adjusted prices only. 2: one observation per independent purchase decision.
+ */
+const TRACK_RECORD_METHOD_VERSION = 2;
+
 export function getTrackRecord(name: string): InsiderTrackRecord | null {
   const row = getDb()
-    .prepare(`SELECT * FROM insider_track_records WHERE insider_name = ? AND price_method_version = 1`)
-    .get(name) as TrackRecordRow | undefined;
+    .prepare(`SELECT * FROM insider_track_records WHERE insider_name = ? AND price_method_version = ?`)
+    .get(name, TRACK_RECORD_METHOD_VERSION) as TrackRecordRow | undefined;
   return row ? rowToTrackRecord(row) : null;
 }
 
@@ -1047,7 +1117,7 @@ export function upsertTrackRecord(record: InsiderTrackRecord): void {
         accuracy_3m, accuracy_6m, avg_return_3m, recent_trades, last_updated, error, pattern, price_method_version
       ) VALUES (
         @insider_name, @insider_role, @total_trades, @profitable_3m, @profitable_6m,
-        @accuracy_3m, @accuracy_6m, @avg_return_3m, @recent_trades, @last_updated, @error, @pattern, 1
+        @accuracy_3m, @accuracy_6m, @avg_return_3m, @recent_trades, @last_updated, @error, @pattern, @price_method_version
       )
       ON CONFLICT(insider_name) DO UPDATE SET
         insider_role = excluded.insider_role,
@@ -1076,6 +1146,7 @@ export function upsertTrackRecord(record: InsiderTrackRecord): void {
       last_updated: record.lastUpdated ?? new Date().toISOString(),
       error: record.error ?? null,
       pattern: record.pattern ?? null,
+      price_method_version: TRACK_RECORD_METHOD_VERSION,
     });
 }
 
@@ -1467,7 +1538,7 @@ export interface OutcomeCandidate {
  * One candidate per ticker per entry date, taken from the FIRST time we saw that
  * signal (MIN(id)) so the score is the one that was actionable then — scoring a
  * signal by a later, already-decayed row would leak hindsight into the label.
- * Entry date follows the backtest convention: max(trade, filing, first-seen).
+ * Entry date is `signalEntryDate`: the first close the sighting could trade.
  */
 export function getOutcomeCandidates(): OutcomeCandidate[] {
   // Entry date is resolved in JS: SQLite's scalar MAX(a,b,c) cannot be mixed with
@@ -1475,7 +1546,7 @@ export function getOutcomeCandidates(): OutcomeCandidate[] {
   const rows = getDb()
     .prepare(
       `
-      SELECT ticker, trade_date, filing_date, substr(scraped_at, 1, 10) AS seen_date,
+      SELECT ticker, trade_date, filing_date, scraped_at, substr(scraped_at, 1, 10) AS seen_date,
              score, conviction_level AS conviction, score_breakdown AS breakdown, company_name, source_urls, politician_trades
       FROM signals
       WHERE id IN (
@@ -1492,6 +1563,7 @@ export function getOutcomeCandidates(): OutcomeCandidate[] {
     ticker: string;
     trade_date: string | null;
     filing_date: string | null;
+    scraped_at: string;
     seen_date: string;
     score: number;
     conviction: string | null;
@@ -1501,12 +1573,9 @@ export function getOutcomeCandidates(): OutcomeCandidate[] {
     politician_trades: string | null;
   }[];
 
-  const ymd = (v: string | null | undefined) => (v && /^\d{4}-\d{2}-\d{2}$/.test(v) ? v : '');
   const out = new Map<string, OutcomeCandidate>();
   for (const r of rows) {
-    // max(trade, filing, first-seen) — the date the signal was actionable.
-    const entryDate = [ymd(r.trade_date), ymd(r.filing_date), ymd(r.seen_date)].sort().pop() || '';
-    if (!entryDate) continue;
+    const entryDate = signalEntryDate(r.trade_date, r.filing_date, r.scraped_at);
     const key = `${r.ticker}|${entryDate}`;
     if (!out.has(key)) {
       out.set(key, {
@@ -2023,7 +2092,13 @@ export interface TickerMeta {
   fetchedAt: string;
 }
 
-export function getTickerMeta(ticker: string, maxAgeMs: number): TickerMeta | null {
+/**
+ * The last known company context, however old. `fetchedAt` says when to refresh
+ * it, never whether to use it: a market cap picks the ladder in
+ * `getDollarVolumePoints`, so dropping a day-old one moved the score far more
+ * than a day of drift ever could (COPR 65.6 → 14.3 → 61.9 with no new filing).
+ */
+export function getTickerMeta(ticker: string): TickerMeta | null {
   const row = getDb()
     .prepare(`SELECT * FROM ticker_meta WHERE ticker = ?`)
     .get(ticker.toUpperCase()) as
@@ -2041,8 +2116,6 @@ export function getTickerMeta(ticker: string, maxAgeMs: number): TickerMeta | nu
       }
     | undefined;
   if (!row?.fetched_at) return null;
-  const at = Date.parse(row.fetched_at);
-  if (Number.isNaN(at) || Date.now() - at > maxAgeMs) return null;
   return {
     ticker: row.ticker,
     marketCap: row.market_cap ?? undefined,
@@ -2057,6 +2130,7 @@ export function getTickerMeta(ticker: string, maxAgeMs: number): TickerMeta | nu
   };
 }
 
+/** Record a fetch. A field the source did not deliver keeps its last known value. */
 export function upsertTickerMeta(meta: {
   ticker: string;
   marketCap?: number;
@@ -2073,14 +2147,15 @@ export function upsertTickerMeta(meta: {
       `INSERT INTO ticker_meta (ticker, market_cap, sector, earnings_date, earnings_timing, short_pct_float, float_shares, avg_dollar_volume, pct_from_52w_high, fetched_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(ticker) DO UPDATE SET
-         market_cap = excluded.market_cap,
-         sector = excluded.sector,
-         earnings_date = excluded.earnings_date,
-         earnings_timing = excluded.earnings_timing,
-         short_pct_float = excluded.short_pct_float,
-         float_shares = excluded.float_shares,
-         avg_dollar_volume = excluded.avg_dollar_volume,
-         pct_from_52w_high = excluded.pct_from_52w_high,
+         market_cap = COALESCE(excluded.market_cap, market_cap),
+         sector = COALESCE(excluded.sector, sector),
+         -- timing belongs to its date, so both change together
+         earnings_timing = CASE WHEN excluded.earnings_date IS NULL THEN earnings_timing ELSE excluded.earnings_timing END,
+         earnings_date = COALESCE(excluded.earnings_date, earnings_date),
+         short_pct_float = COALESCE(excluded.short_pct_float, short_pct_float),
+         float_shares = COALESCE(excluded.float_shares, float_shares),
+         avg_dollar_volume = COALESCE(excluded.avg_dollar_volume, avg_dollar_volume),
+         pct_from_52w_high = COALESCE(excluded.pct_from_52w_high, pct_from_52w_high),
          fetched_at = excluded.fetched_at`,
     )
     .run(
@@ -2156,8 +2231,8 @@ export interface PriceRow {
  * REPLACE, not DO NOTHING: adjusted closes are restated for the WHOLE history
  * whenever a split or dividend happens, so keeping old rows and appending new
  * ones would weld a pre-split series onto a post-split one and manufacture a
- * −50% gap that trips every stop. A ticker's rows therefore always come from a
- * single fetch and are internally consistent.
+ * −50% gap that trips every stop. This legacy helper remains for fixtures and
+ * old importers only; versioned tickers require replacePriceSeries instead.
  */
 export function upsertPriceRows(rows: readonly PriceRow[]): number {
   if (!rows.length) return 0;
@@ -2168,10 +2243,33 @@ export function upsertPriceRows(rows: readonly PriceRow[]): number {
   );
   const now = new Date().toISOString();
   const tx = getDb().transaction((batch: readonly PriceRow[]) => {
-    for (const r of batch) stmt.run(r.ticker, r.date, r.adjClose, now);
+    for (const r of batch) {
+      if (getDb().prepare('SELECT 1 FROM price_vintages WHERE ticker=? LIMIT 1').get(r.ticker)) throw new Error('Versioned prices require a complete price vintage');
+      stmt.run(r.ticker, r.date, r.adjClose, now);
+    }
   });
   tx(rows);
   return rows.length;
+}
+
+export function replacePriceSeries(vintage: PriceVintage): string {
+  return storePriceVintage(getDb(), vintage);
+}
+
+export function getReviewedPriceVintage(ticker: string): PriceVintage | null {
+  const row = getDb().prepare(`SELECT id,payload FROM price_vintages WHERE ticker=?
+    AND json_extract(payload,'$.review.reviewer') IS NOT NULL ORDER BY julianday(recorded_at) DESC,id DESC LIMIT 1`)
+    .get(ticker) as { id:string; payload:string } | undefined;
+  if (!row) return null;
+  const vintage = JSON.parse(row.payload) as PriceVintage;
+  return { ...vintage, review: { ...vintage.review!, sourceVintageId: row.id } };
+}
+
+export function getPriceVintageIds(): Record<string, string> {
+  const rows = getDb().prepare(`SELECT ticker,id FROM (
+    SELECT ticker,id,ROW_NUMBER() OVER(PARTITION BY ticker ORDER BY julianday(recorded_at) DESC,id DESC) AS rn FROM price_vintages
+  ) WHERE rn=1`).all() as { ticker: string; id: string }[];
+  return Object.fromEntries(rows.map(r => [r.ticker, r.id]));
 }
 
 /** ticker → (date → adjusted close), from `date >= fromYmd`. */
@@ -2179,7 +2277,10 @@ export function getPriceBook(tickers: readonly string[], fromYmd: string): Recor
   const out: Record<string, Record<string, number>> = {};
   if (!tickers.length) return out;
   const stmt = getDb().prepare(
-    `SELECT date, adj_close FROM price_history WHERE ticker = ? AND date >= ? ORDER BY date`,
+    `SELECT date, adj_close FROM price_history p WHERE ticker = ? AND date >= ?
+     AND (EXISTS (SELECT 1 FROM price_vintages v WHERE v.ticker=p.ticker)
+       OR NOT EXISTS (SELECT 1 FROM portfolio_events e WHERE e.ticker=p.ticker AND e.kind='suspect_price'))
+     ORDER BY date`,
   );
   for (const t of tickers) {
     const rows = stmt.all(t, fromYmd) as { date: string; adj_close: number }[];
@@ -2219,21 +2320,20 @@ export interface PortfolioCandidateRow {
 }
 
 /**
- * Live candidates: the FIRST sighting of a ticker on a scrape day (MIN(id)), so
+ * Live candidates: the FIRST qualifying sighting of a ticker on a scrape day, so
  * the score is the one that was actionable at that moment. Taking the day's max
  * would pick the best of N intraday scores after the fact — the same selection
  * bias `getOutcomeCandidates` and `computePerformanceReport` already guard against.
  */
-export function getPortfolioSignalCandidates(minScore: number): PortfolioCandidateRow[] {
+export function getPortfolioSignalCandidates(minScore: number, strict = false): PortfolioCandidateRow[] {
   return getDb()
     .prepare(
       `SELECT id AS signalId, ticker, score, scraped_at AS seenAt
        FROM signals
        WHERE id IN (SELECT id FROM (
          SELECT id, ROW_NUMBER() OVER (PARTITION BY ticker, substr(scraped_at, 1, 10) ORDER BY scraped_at, id) AS rn
-         FROM signals
+         FROM signals WHERE score ${strict ? '>' : '>='} ?
        ) WHERE rn = 1)
-         AND score >= ?
        ORDER BY scraped_at`,
     )
     .all(minScore) as PortfolioCandidateRow[];
@@ -2244,12 +2344,12 @@ export function getPortfolioSignalCandidates(minScore: number): PortfolioCandida
  * were measured at the time (score is never recomputed there), and they reach
  * five weeks further back than `signals`, whose rows rotate out.
  */
-export function getPortfolioOutcomeCandidates(minScore: number): PortfolioCandidateRow[] {
+export function getPortfolioOutcomeCandidates(minScore: number, strict = false): PortfolioCandidateRow[] {
   return getDb()
     .prepare(
       `SELECT ticker, MAX(score) AS score, entry_date AS seenAt, NULL AS signalId
        FROM signal_outcomes
-       WHERE score >= ?
+       WHERE score ${strict ? '>' : '>='} ?
        GROUP BY ticker, entry_date
        ORDER BY entry_date`,
     )
@@ -2418,7 +2518,8 @@ export function getPortfolioPositions(): PortfolioPosition[] {
 /**
  * Positions and events are a PROJECTION of the same deterministic simulation
  * the curve comes from, not an independent record, so they are rewritten whole
- * on every run. The curve itself stays append-only (see insertPortfolioEquity).
+ * on every run. The orchestrator replaces the curve in the same transaction
+ * and archives the previous complete result before a changed replay.
  */
 export function replacePortfolioPositions(positions: readonly PortfolioPosition[]): void {
   const db = getDb();
@@ -2552,13 +2653,10 @@ const PORTFOLIO_CONFIG_VERSION_KEY = 'portfolio_config_version';
  * in `src/types` never reaches that installation. That is the entire reason
  * this function exists.
  *
- * What it does, once per version bump:
- *   - a stored exit value that still equals the v1 default is DELETED from the
- *     overlay, so the new default shows through (and so will the next one);
- *   - a stored exit value that differs is a deliberate choice and is KEPT.
- *
- * Deleting rather than overwriting is the point: the overlay ends up holding
- * only what the user actually decided.
+ * Version 4 is the explicitly owner-authorized exit-policy rollout: archive
+ * the old book/config, set the selected exits once, and preserve unrelated
+ * capital, allocation and entry settings. Later v4 user edits survive restart.
+ * Older installations first receive the existing pre-v3 default reconciliation.
  */
 export function migratePortfolioConfig(): { migrated: string[]; kept: string[] } | null {
   const db = getDb();
@@ -2577,38 +2675,40 @@ export function migratePortfolioConfig(): { migrated: string[]; kept: string[] }
   const row = db.prepare(`SELECT value FROM app_settings WHERE key = ?`).get(PORTFOLIO_CONFIG_KEY) as
     | { value: string }
     | undefined;
-  const stored = safeParse<Record<string, unknown> | null>(row?.value ?? null, null);
-  if (!stored) {
-    // Nothing has ever been overridden — the new defaults already apply.
-    stamp();
-    return { migrated: [], kept: [] };
-  }
-
+  const stored = safeParse<Record<string, unknown>>(row?.value ?? null, {});
+  const previous = { config: row?.value ?? null, meta: getPortfolioRunMeta(),
+    equity: getPortfolioEquity(), positions: getPortfolioPositions(), events: getPortfolioEvents(5000),
+    experiments: db.prepare('SELECT id,state_json FROM portfolio_experiments ORDER BY id').all() };
   const migrated: string[] = [];
   const kept: string[] = [];
-  for (const [key, superseded] of Object.entries(PORTFOLIO_SUPERSEDED_DEFAULTS)) {
-    if (!(key in stored)) continue;
-    if (superseded.includes(stored[key])) {
-      delete stored[key];
-      migrated.push(key);
-    } else {
-      kept.push(key);
+  // Preserve the existing pre-v3 migration for old installations. Version 4
+  // applies the explicitly owner-selected exit policy, preserving allocations.
+  if (Number(versionRow?.value ?? 0) < 3) {
+    for (const [key, superseded] of Object.entries(PORTFOLIO_SUPERSEDED_DEFAULTS)) {
+      if (!(key in stored)) continue;
+      if (superseded.includes(stored[key])) { delete stored[key]; migrated.push(key); }
+      else kept.push(key);
     }
   }
-
-  const tx = db.transaction(() => {
-    db.prepare(
-      `INSERT INTO app_settings (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-    ).run(PORTFOLIO_CONFIG_KEY, JSON.stringify(stored));
+  for (const [key, value] of Object.entries(PORTFOLIO_SELECTED_EXIT_POLICY)) {
+    if (stored[key] !== value) migrated.push(key);
+    stored[key] = value;
+  }
+  db.transaction(() => {
+    if (row || previous.equity.length || previous.experiments.length) {
+      archivePortfolioRevision('before-exit-policy-v2-migration', previous);
+    }
+    db.prepare(`INSERT INTO app_settings(key,value) VALUES(?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(PORTFOLIO_CONFIG_KEY, JSON.stringify(stored));
     stamp();
-  });
-  tx();
+  })();
   return { migrated, kept };
 }
 
 export function setPortfolioConfig(partial: Partial<PortfolioConfig>): PortfolioConfig {
   const merged: PortfolioConfig = { ...getPortfolioConfig(), ...partial };
+  if (merged.exitExecution != null && !['same_close', 'next_close'].includes(merged.exitExecution)) throw new Error('Invalid exit execution');
+  if (merged.profitFloor != null && (!Number.isFinite(merged.profitFloor) || merged.profitFloor < 0 || merged.profitFloor >= merged.trailArm)) throw new Error('Profit floor must be nonnegative and below trailing activation');
   getDb()
     .prepare(
       `INSERT INTO app_settings (key, value) VALUES (?, ?)
@@ -2624,6 +2724,10 @@ export function setPortfolioConfig(partial: Partial<PortfolioConfig>): Portfolio
  * not computed with.
  */
 export interface PortfolioRunMeta {
+  provenance?: PortfolioState['meta']['provenance'];
+  positionMarks?: Record<string, { date: string; px: number }>;
+  entrySigmas?: Record<string, number | null>;
+  pendingExits?: Record<string, PortfolioExitReason>;
   config: PortfolioConfig;
   /**
    * Which builder produced the stored curve. Absent on curves written before
@@ -2681,7 +2785,12 @@ export function archiveExperimentCandidates(id: string, candidates: PortfolioCan
       insert.run(id, c.ticker, c.earliestDate, JSON.stringify(c));
     }
   })();
-  const rows = db.prepare('SELECT candidate_json FROM portfolio_experiment_candidates WHERE experiment_id = ? ORDER BY earliest_date, ticker').all(id) as { candidate_json: string }[];
+  return getArchivedExperimentCandidates(id);
+}
+
+/** The archived candidates exactly as the last run replayed them; reads only. */
+export function getArchivedExperimentCandidates(id: string): PortfolioCandidate[] {
+  const rows = getDb().prepare('SELECT candidate_json FROM portfolio_experiment_candidates WHERE experiment_id = ? ORDER BY earliest_date, ticker').all(id) as { candidate_json: string }[];
   return rows.map((r) => JSON.parse(r.candidate_json) as PortfolioCandidate);
 }
 

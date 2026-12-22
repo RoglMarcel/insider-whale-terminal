@@ -4,6 +4,7 @@ import { XMLParser } from 'fast-xml-parser';
 import type { RawInsiderTrade } from '../../src/types';
 import { createRequestPacer, retryTransient, SourceHttpError } from './reliability';
 import { cleanText, isValidTicker, canonicalTicker } from './util';
+import { withoutZone } from '../../src/lib/utcDate';
 import { SEC_USER_AGENT } from './sellside';
 import { marketInstant } from '../marketSchedule';
 
@@ -212,11 +213,11 @@ export function mapOwnershipDocument(doc: any, ref: FilingRef): RawInsiderTrade[
       role: [...new Set(reportingOwners.map(o => o.role))].join(', ') || 'Other',
       reportingOwners, issuerCik: strVal(issuer?.issuerCik).replace(/^0+/, ''),
       transactionType: code === 'P' ? (isTrue(od.aff10b5One) ? '10b5-1 Purchase' : 'P - Purchase') : code,
-      tradeDate: strVal(tx?.transactionDate), filingDate: ref.filingDate, revisionAt: ref.revisionAt,
+      tradeDate: withoutZone(strVal(tx?.transactionDate)), filingDate: ref.filingDate, revisionAt: ref.revisionAt,
       shares, price, value: price == null ? 0 : shares * price,
       source: 'edgar', sourceUrl: ref.indexUrl, filingAccession: accession, filingRow,
       transactionId: `filing:${accession}:row:${filingRow}`,
-      originalSubmissionDate: strVal(od.dateOfOriginalSubmission) || undefined,
+      originalSubmissionDate: withoutZone(strVal(od.dateOfOriginalSubmission)) || undefined,
       securityTitle: strVal(tx?.securityTitle),
       ownershipNature: [strVal(tx?.ownershipNature?.directOrIndirectOwnership), strVal(tx?.ownershipNature?.natureOfOwnership)].join('|'),
       amendment, integrityStatus: amendment ? 'unlinked-amendment' : undefined,
@@ -225,7 +226,7 @@ export function mapOwnershipDocument(doc: any, ref: FilingRef): RawInsiderTrade[
   if (amendment && !trades.length) trades.push({
     ticker, companyName, insiderName: reportingOwners.map(o => o.name).sort().join(' / ') || 'Unknown',
     role: reportingOwners.map(o => o.role).join(', ') || 'Other', reportingOwners,
-    issuerCik: strVal(issuer?.issuerCik).replace(/^0+/, ''), originalSubmissionDate: strVal(od.dateOfOriginalSubmission) || undefined,
+    issuerCik: strVal(issuer?.issuerCik).replace(/^0+/, ''), originalSubmissionDate: withoutZone(strVal(od.dateOfOriginalSubmission)) || undefined,
     tradeDate: '', filingDate: ref.filingDate, revisionAt: ref.revisionAt,
     transactionType: 'Unknown', shares: 0, value: 0, source: 'edgar', sourceUrl: ref.indexUrl,
     filingAccession: accession, transactionId: `filing:${accession}:metadata`, amendment: true, integrityStatus: 'unlinked-amendment',

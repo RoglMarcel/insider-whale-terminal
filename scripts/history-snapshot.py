@@ -15,6 +15,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -32,12 +33,17 @@ DESKTOP_TABLES = {
     'insider_trades': ['ticker', 'insider_key', 'trade_date', 'value_cents'],
     'signal_outcomes': ['ticker', 'entry_date', 'horizon'],
     'price_history': ['ticker', 'date'],
+    'price_vintages': ['id'],
     'portfolio_experiment_candidates': ['experiment_id', 'ticker', 'earliest_date'],
 }
 
 
 def gh(*args):
-    return subprocess.run(['gh', *args], check=True, text=True, capture_output=True).stdout
+    result = subprocess.run(['gh', *args], text=True, capture_output=True)
+    if result.returncode:
+        print(f'gh {args[0]} failed: {result.stderr.strip()}', file=sys.stderr)
+        raise subprocess.CalledProcessError(result.returncode, result.args, result.stdout, result.stderr)
+    return result.stdout
 
 
 def release(repo):
@@ -54,6 +60,13 @@ def assets(repo, release_id):
                          f'repos/{repo}/releases/{release_id}/assets?per_page=100'))
     return [a for page in pages for a in page
             if a['state'] == 'uploaded' and ASSET.fullmatch(a['name'])]
+
+
+def upload_asset(rel, archive):
+    """Return the asset the upload created; a release lookup right after can be stale."""
+    url = rel['upload_url'].split('{')[0] + '?name=' + archive.name
+    return json.loads(gh('api', '--method', 'POST', '-H', 'Content-Type: application/gzip',
+                         '--input', str(archive), url))
 
 
 def download_asset(repo, asset, target):
@@ -119,13 +132,13 @@ def merge_desktop(target, incoming):
             source = [r[1] for r in db.execute(f'PRAGMA desktop.table_info("{table}")')]
             if not source:
                 continue
-            if not columns and table in ('signal_outcomes', 'price_history', 'portfolio_experiment_candidates'):
+            if not columns and table in ('signal_outcomes', 'price_history', 'price_vintages', 'portfolio_experiment_candidates'):
                 # A release from an older app is migrated by the Node runner;
                 # retain the incoming table's schema so its evidence survives.
                 schema = db.execute("SELECT sql FROM desktop.sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0]
                 db.execute(schema)
                 columns = [r[1] for r in db.execute(f'PRAGMA main.table_info("{table}")')]
-            cols = [c for c in columns if c != 'id' and c in source]
+            cols = [c for c in columns if (c != 'id' or table == 'price_vintages') and c in source]
             if not all(c in cols for c in identity):
                 raise RuntimeError(f'Cannot safely merge desktop table {table}')
             names = ', '.join('"' + c.replace('"', '""') + '"' for c in cols)
@@ -139,6 +152,18 @@ def merge_desktop(target, incoming):
                 db.execute('''UPDATE price_history AS t SET adj_close=s.adj_close, fetched_at=s.fetched_at
                     FROM desktop.price_history AS s WHERE t.ticker=s.ticker AND t.date=s.date
                     AND julianday(s.fetched_at)>COALESCE(julianday(t.fetched_at),0) AND s.adj_close>0''')
+        # Complete vintages win over all legacy per-row copies, including
+        # quarantines with zero accepted prices. Same ordering as priceCache.ts.
+        if list(db.execute('PRAGMA main.table_info(price_vintages)')):
+            latest = list(db.execute('''SELECT ticker,payload FROM (
+                SELECT ticker,payload,ROW_NUMBER() OVER(PARTITION BY ticker
+                    ORDER BY julianday(recorded_at) DESC,id DESC) AS rn FROM price_vintages
+            ) WHERE rn=1'''))
+            for ticker, payload in latest:
+                vintage = json.loads(payload)
+                db.execute('DELETE FROM price_history WHERE ticker=?', (ticker,))
+                db.executemany('INSERT INTO price_history(ticker,date,adj_close,fetched_at) VALUES(?,?,?,?)',
+                               [(ticker, p['date'], p['px'], vintage['fetchedAt']) for p in vintage['clean']])
         db.commit()
 
 
@@ -228,13 +253,12 @@ def save(repo, path, output, run_id, attempt):
            '--prerelease', '--latest=false', '--title', 'Cloud history snapshots',
            '--notes', 'Operational SQLite backups, not an application release. See docs/history-persistence.md.')
         rel = release(repo)
-    existing = assets(repo, rel['id'])
-    if not any(a['name'] == name for a in existing):
-        gh('release', 'upload', TAG, str(archive), '--repo', repo)
-    # Read back the actual bytes before acknowledging durability.
+    existing = [a for a in assets(repo, rel['id']) if a['name'] == name]
+    asset = existing[0] if existing else upload_asset(rel, archive)
+    # Read back the actual bytes by immutable ID before acknowledging durability.
     with tempfile.TemporaryDirectory() as directory:
         tmp = Path(directory)
-        gh('release', 'download', TAG, '--repo', repo, '--pattern', name, '--dir', str(tmp))
+        download_asset(repo, asset, tmp / name)
         unpack(tmp / name, tmp / 'verified.db', ASSET.fullmatch(name)[1])
     print(f'Persisted and verified {name}')
 

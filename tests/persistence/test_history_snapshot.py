@@ -40,24 +40,26 @@ class PersistenceTests(unittest.TestCase):
         self.download = patch.object(history, 'download_asset', side_effect=lambda repo, asset, target: shutil.copyfile(self.remote / asset['name'], target)).start()
         patch.dict(os.environ, {'GITHUB_SHA': 'abc'}).start()
 
+    def listing(self):
+        return [{'id': i, 'name': p.name, 'state': 'uploaded', 'created_at': f'{i:09d}'}
+                for i, p in enumerate(sorted(self.remote.iterdir()), 1)]
+
     def gh(self, *args):
+        if args[0] == 'api' and '--input' in args:
+            if self.upload_failure:
+                raise subprocess.CalledProcessError(1, args, stderr='upload failed')
+            source = Path(args[args.index('--input') + 1])
+            self.assertEqual(args[-1], f'https://uploads.github.com/repos/owner/repo/releases/1/assets?name={source.name}')
+            shutil.copyfile(source, self.remote / source.name)
+            return json.dumps(next(a for a in self.listing() if a['name'] == source.name))
         if args[0] == 'api':
             if '/releases/tags/' in args[-1]:
                 if not self.exists:
                     raise subprocess.CalledProcessError(1, args, stderr='gh: Not Found (HTTP 404)')
-                return json.dumps({'id': 1})
-            return json.dumps([[{'id': i, 'name': p.name, 'state': 'uploaded', 'created_at': f'{i:09d}'}
-                                for i, p in enumerate(sorted(self.remote.iterdir()), 1)]])
+                return json.dumps({'id': 1, 'upload_url': 'https://uploads.github.com/repos/owner/repo/releases/1/assets{?name,label}'})
+            return json.dumps([self.listing()])
         if args[:2] == ('release', 'create'):
             self.exists = True
-        elif args[:2] == ('release', 'upload'):
-            if self.upload_failure:
-                raise subprocess.CalledProcessError(1, args, stderr='upload failed')
-            shutil.copyfile(args[3], self.remote / Path(args[3]).name)
-        elif args[:2] == ('release', 'download'):
-            name = args[args.index('--pattern') + 1]
-            dest = Path(args[args.index('--dir') + 1])
-            shutil.copyfile(self.remote / name, dest / name)
         else:
             raise AssertionError(args)
         return ''
@@ -67,6 +69,7 @@ class PersistenceTests(unittest.TestCase):
 
     def test_restore_downloads_selected_id_without_second_release_lookup(self):
         self.save()
+        self.download.reset_mock()
         original = self.gh
         def stale_release(*args):
             if args[:2] == ('release', 'download'):
@@ -76,6 +79,23 @@ class PersistenceTests(unittest.TestCase):
             history.restore('owner/repo', self.db)
         self.download.assert_called_once()
         self.assertEqual(self.download.call_args.args[1]['id'], 1)
+
+    def test_save_reads_back_uploaded_id_while_release_listing_is_stale(self):
+        # Run 47204037549: the asset was uploaded, then a release lookup made
+        # before the upload was served again and the read-back failed.
+        self.save()
+        stale = json.dumps([self.listing()])
+        original = self.gh
+        def stale_listing(*args):
+            if args[0] == 'api' and '--input' not in args and '/releases/tags/' not in args[-1]:
+                return stale
+            return original(*args)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO signals VALUES(2, 'NEW', '2026-09-22')")
+        with patch.object(history, 'gh', side_effect=stale_listing):
+            self.save('101')
+        new = next(a for a in self.listing() if a['name'].startswith('history-101-'))
+        self.assertEqual(self.download.call_args.args[1]['id'], new['id'])
 
     def test_large_database_roundtrip(self):
         # Larger than GitHub's raw Git blob limit, including an incompressible row.
@@ -243,6 +263,34 @@ class AssetDownloadTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'HTTP 403'):
                     history.download_asset('owner/repo', {'id': 123}, target)
             self.assertFalse(target.exists())
+
+
+class PriceVintageTests(unittest.TestCase):
+    def test_whole_quarantine_wins_over_legacy_and_recovers_with_corrected_vintage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target, source = Path(directory) / 'target.db', Path(directory) / 'source.db'
+            schema = '''CREATE TABLE price_history(ticker TEXT,date TEXT,adj_close REAL,fetched_at TEXT,PRIMARY KEY(ticker,date));
+                CREATE TABLE price_vintages(id TEXT PRIMARY KEY,ticker TEXT,recorded_at TEXT,payload TEXT);'''
+            for file in (target, source):
+                with closing(sqlite3.connect(file)) as db, db:
+                    db.executescript(schema)
+            with closing(sqlite3.connect(target)) as db, db:
+                db.execute('INSERT INTO price_history VALUES(?,?,?,?)', ('ALP','2026-09-21',4.56,'2026-10-01'))
+                db.execute('INSERT INTO price_vintages VALUES(?,?,?,?)', ('a'*64,'ALP','2026-10-02',json.dumps({
+                    'ticker':'ALP','fetchedAt':'2026-10-02','clean':[]})))
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute('INSERT INTO price_history VALUES(?,?,?,?)', ('ALP','2026-09-21',4.56,'2026-10-03'))
+            history.merge_desktop(target, source)
+            with closing(sqlite3.connect(target)) as db:
+                self.assertEqual(list(db.execute('SELECT * FROM price_history')), [])
+            with closing(sqlite3.connect(source)) as db, db:
+                db.execute('INSERT INTO price_vintages VALUES(?,?,?,?)', ('b'*64,'ALP','2026-10-04',json.dumps({
+                    'ticker':'ALP','fetchedAt':'2026-10-04','clean':[{'date':'2026-09-22','px':4.6}]})))
+            history.merge_desktop(target, source)
+            history.merge_desktop(target, source)
+            with closing(sqlite3.connect(target)) as db:
+                self.assertEqual(list(db.execute('SELECT date,adj_close FROM price_history')), [('2026-09-22',4.6)])
+                self.assertEqual(db.execute('SELECT COUNT(*) FROM price_vintages').fetchone()[0], 2)
 
 
 if __name__ == '__main__':

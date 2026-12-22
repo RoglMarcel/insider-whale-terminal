@@ -1,0 +1,51 @@
+.portfolio-dashboard { --portfolio-above80: #f5c66a; }
+.four-portfolios.portfolio-comparison { display: block; }
+.four-portfolios .portfolio-comparison-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.four-portfolios .portfolio-summary { display: block; padding: 0; min-inline-size: 0; }
+.four-portfolios .portfolio-summary-toggle {
+  display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start;
+  inline-size: 100%; block-size: 100%; padding: 14px;
+  background: transparent; border: 0; border-radius: 5px; color: inherit; text-align: start;
+}
+.four-portfolios .portfolio-summary-toggle:not(:disabled) { cursor: pointer; }
+.four-portfolios .portfolio-summary-toggle:hover:not(:disabled),
+.four-portfolios .portfolio-summary-toggle[aria-pressed='true'] { background: var(--bg-glass-hover); }
+.four-portfolios .portfolio-summary-toggle[aria-pressed='true'] { outline: 2px solid var(--series-color); outline-offset: -3px; }
+.four-portfolios .portfolio-summary-toggle:focus-visible { outline: 2px solid var(--text-primary); outline-offset: -4px; }
+.four-portfolios .portfolio-summary-label { text-transform: none; letter-spacing: normal; font-size: 12px; align-items: center; min-block-size: 30px; }
+.portfolio-line-swatch { flex: 0 0 24px; }
+.four-portfolios .portfolio-summary-value { display: block; align-self: flex-start; margin-top: 8px; font-size: 28px; }
+.four-portfolios .portfolio-summary-return { display: block; font-size: 14px; }
+.four-portfolios .portfolio-summary-exposure, .four-portfolios .portfolio-summary-drawdown { display: block; font-size: 12px; }
+.four-portfolios .portfolio-summary-exposure { margin-top: 10px; }
+.portfolio-comparison-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 14px; }
+.portfolio-comparison-controls p { flex: 1 1 200px; font-size: 12px; color: var(--text-secondary); }
+.portfolio-comparison-controls .btn { min-block-size: 40px; font-size: 12px; }
+.four-portfolios .portfolio-comparison-chart { block-size: 420px; height: 420px; margin-top: 8px; }
+.portfolio-end-labels text { font-variant-numeric: tabular-nums; }
+.four-portfolios .recharts-cartesian-axis-tick-value { font-size: 13px; }
+.four-portfolios .recharts-wrapper:not(:focus-within):not(:hover) .recharts-tooltip-wrapper,
+.four-portfolios .recharts-wrapper:not(:focus-within):not(:hover) .recharts-tooltip-cursor,
+.four-portfolios .recharts-wrapper:not(:focus-within):not(:hover) .recharts-active-dot { visibility: hidden !important; }
+.portfolio-dashboard .portfolio-switch { flex-wrap: wrap; }
+.portfolio-dashboard[data-portfolio='insider'] .portfolio-switch .btn[aria-pressed='true'] { color: var(--portfolio-insider); }
+.portfolio-dashboard[data-portfolio='above80'] .portfolio-switch .btn[aria-pressed='true'] {
+  color: var(--portfolio-above80);
+  background: color-mix(in srgb, var(--portfolio-above80) 13%, transparent);
+  border-color: color-mix(in srgb, var(--portfolio-above80) 35%, transparent);
+}
+@media (min-width: 1280px) {
+  .four-portfolios .portfolio-comparison-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .four-portfolios .portfolio-comparison-chart { height: 460px; block-size: 460px; }
+}
+@media (max-width: 767px) {
+  .four-portfolios .portfolio-comparison-grid { grid-template-columns: 1fr; }
+  .four-portfolios .portfolio-summary-toggle { display: grid; grid-template-columns: minmax(0,1fr) auto; column-gap: 8px; padding: 10px 12px; }
+  .four-portfolios .portfolio-summary-label { grid-column: 1; min-block-size: 0; }
+  .four-portfolios .portfolio-summary-value { grid-column: 2; grid-row: 1 / 3; align-self: center; margin: 0; font-size: 24px; }
+  .four-portfolios .portfolio-summary-return { grid-column: 1; font-size: 13px; }
+  .four-portfolios .portfolio-summary-exposure, .four-portfolios .portfolio-summary-drawdown { grid-column: 1 / -1; }
+  .four-portfolios .portfolio-summary-exposure { margin-top: 6px; }
+  .four-portfolios .portfolio-comparison-chart { height: 300px; block-size: 300px; }
+  .portfolio-dashboard .portfolio-switch .btn { flex-basis: 100%; }
+}

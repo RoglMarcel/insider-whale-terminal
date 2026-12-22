@@ -8,6 +8,10 @@ export const VALUATION_MODELS = [
   'NAV', 'Liquidation value', 'Replacement value', 'Stuttgart method', 'Black-Scholes real options', 'SOTP',
 ] as const;
 
+/** Statements about the result itself, written by `calculateFairValue` and nobody else. */
+const CORRIDOR_NOTE = 'Model corridor is scenario uncertainty, not a statistical confidence interval.';
+const UNAVAILABLE_NOTE = 'No positive earnings, book value or supported cashflows; no defensible numerical fallback.';
+
 /** Five explicit annual periods plus Gordon terminal value; rates are decimals. */
 export function discountedCashFlow(cash: number, growth: number, discount: number, terminal: number): number {
   if (![cash, growth, discount, terminal].every(Number.isFinite) || cash <= 0 || discount <= terminal || discount <= 0 || growth <= -1 || terminal <= -1) return NaN;
@@ -42,7 +46,10 @@ export function realOptionCall(asset: number, exercise: number, years: number, r
 
 /** Only source-backed inputs enter the model. Defaults never count toward a higher level. */
 export function calculateFairValue(raw: Record<string, FundamentalDatum>, now = Date.now(), warnings: string[] = [], currency = 'USD'): FairValueResult {
-  warnings = [...warnings];
+  // A saved result is recalculated from its own warnings. Its statements about the
+  // old result must not pile up: one entry carried the same sentence 431 times and
+  // the shared catalogue outgrew the size its readers accept.
+  warnings = [...new Set(warnings)].filter(w => w !== CORRIDOR_NOTE && w !== UNAVAILABLE_NOTE);
   const inputs = validateFundamentals(raw, now, currency, warnings);
   const v = (key: string) => inputs[key]?.value;
   const positive = (key: string) => (v(key) ?? 0) > 0;
@@ -211,5 +218,5 @@ export function calculateFairValue(raw: Record<string, FundamentalDatum>, now = 
   const multiplier = 1 + weight * (safetyMarginMet && recommendation === 'undervalued' ? 0.15 : recommendation === 'overvalued' ? -0.1 : 0);
   return { version: 3, methodology: 4, qualityReasons, missingQualityInputs, calculatedAt: new Date(now).toISOString(), currency, level, status, price, low, high, fairValue: median, scenarios,
     upsidePct, mispricingPct, safetyMarginMet, marginOfSafety, entryPrice, weight, multiplier, recommendation, inputs, assumptions,
-    warnings: [...warnings, 'Model corridor is scenario uncertainty, not a statistical confidence interval.', ...(status === 'unavailable' ? ['No positive earnings, book value or supported cashflows; no defensible numerical fallback.'] : [])], models };
+    warnings: [...warnings, CORRIDOR_NOTE, ...(status === 'unavailable' ? [UNAVAILABLE_NOTE] : [])], models };
 }

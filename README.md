@@ -204,18 +204,18 @@ finalScore = clamp(corroboration applies ? normalized × softMult : normalized, 
 | Faktor | Implementierte Bedeutung |
 |---|---|
 | Rolle | Höherer Rang für relevante Unternehmensverantwortliche; unbekannte Rolle wird ausdrücklich behandelt |
-| Kaufgröße | Durchschnittlicher qualifizierter Kaufwert pro Insider im relevanten Fenster; marktwertrelativ, wenn Marktkapitalisierung vorliegt, ansonsten absolute Klassen |
+| Kaufgröße | Durchschnittlicher qualifizierter Kaufwert pro Insider im relevanten Fenster; marktwertrelativ, wenn Marktkapitalisierung vorliegt, ansonsten absolute Klassen. Gelesen zusammen mit dem Cluster aus dem stärksten Teil-Cluster (`clusterSizeReading`). Die letzte bekannte Marktkapitalisierung gilt, bis eine neue vorliegt |
 | Transaktionstyp | Wertgewichtete Qualität der berücksichtigten Kaufarten |
-| Cluster | Verstärkung durch mehrere unterschiedliche kaufende Insider |
+| Cluster | Verstärkung durch mehrere unterschiedliche kaufende Insider. Meldende mit gemeinsamer SEC-Nummer, etwa eine Person und ihr Fonds, zählen je Ticker als ein Käufer (`src/lib/buyers.ts`). Für jedes k werden die k größten Käufer als Cluster der Größe k auf ihrem eigenen Durchschnitt bewertet; das beste Produkt aus Größenpunkten und Cluster-Multiplikator gilt. Ein zusätzlicher Käufer oder ein größerer Kauf kann den Wert dadurch nie senken; gleich große Käufe ergeben dasselbe wie der einfache Durchschnitt |
 | Earnings | Zeitabhängiger Kontext für Insider beziehungsweise Optionen; nicht jeder Insider erhält denselben Timing-Bonus |
 | VIX | Begrenzte graduelle Kontextverstärkung; fehlender VIX bleibt neutral |
 | Aktualität | Getrennte Alterung von Insider- und Optionsbelegen; zukünftige/fehlende Daten nicht als frische Beobachtung behandeln |
 | Optionen | Bullische minus bearische Prints; geometrisch abnehmende Zusatzwirkung verhindert beliebige Verstärkung durch Zeilenanzahl |
-| Track Record | Begrenzte Verstärkung/Abschwächung bei geeigneter historischer Abdeckung |
+| Track Record | Begrenzte Verstärkung/Abschwächung bei geeigneter historischer Abdeckung. Gezählt werden unabhängige Kaufentscheidungen: Wiederholungskäufe derselben Aktie innerhalb von 90 Tagen (dem 3-Monats-Messfenster) zählen einmal, mindestens fünf sind nötig |
 | Bewertung | Aktueller `fairValue.multiplier`; alter `upsidePct`-Pfad ist eine Kompatibilitätsnaht |
 | Politik und Bestätigung | Eigener politischer Beitrag; Combo-Stufen verwenden das Maximum der passenden Soft-Multiplikatoren, nicht deren Produkt |
 
-Standardwerte: Halbsättigung 105; Bestätigungsbonus erst ab normalisiertem Score 50. `HIGH` beginnt bei 80, `WATCH` bei 50, darunter `LOW`. Eine Classic-Combo kann ×1,20 beitragen; politische Combo-Stufen sind begrenzt und separat definiert. Shadow-Konfigurationen dienen zum Vergleich mit älteren/alternativen Regeln und ersetzen nicht unbemerkt den Live-Score.
+Standardwerte: Halbsättigung 105; Bestätigungsbonus erst ab normalisiertem Score 50. `HIGH` beginnt bei 80, `WATCH` bei 50, darunter `LOW`; maßgeblich ist der veröffentlichte, auf eine Nachkommastelle gerundete Score, derselbe Wert, den Anzeige, Alert-Regeln und Depot-Einstieg verwenden. Eine Classic-Combo kann ×1,20 beitragen; politische Combo-Stufen sind begrenzt und separat definiert. Shadow-Konfigurationen dienen zum Vergleich mit älteren/alternativen Regeln und ersetzen nicht unbemerkt den Live-Score.
 
 Ein negativer `legSum` wird nicht durch Kontext-Multiplikatoren verstärkt. Ausgabewerte müssen endlich bleiben; Scoring darf Eingabeaggregate nicht mutieren. `tests/invariants.test.ts`, Golden-Dateien und `verify:scoring` prüfen diese Verträge. Historische IC-/Backtest-Ergebnisse sind Stichprobenbefunde und kein Nachweis zukünftiger Überrendite.
 
@@ -243,7 +243,7 @@ Der Cashflow-Ansatz verwendet eine Wachstumsphase und einen Übergang zum Termin
 
 DCF-FCFF bewertet Unternehmens-Cashflows und benötigt insbesondere passenden FCFF, WACC, Aktienzahl, Barmittel und Schulden. DCF-FCFE bewertet Eigenkapital-Cashflows je Aktie und verwendet Eigenkapitalkosten. Standard-FCF, unverschuldeter FCF und FCF nach Finanzierung dürfen nicht ohne Definitionsabgleich ersetzt werden. Cash wird im FCFE-Proxy nicht nochmals addiert; aktuelle Nettokreditaufnahme wird nicht unbegrenzt fortgeschrieben.
 
-Relative Modelle benötigen unabhängig beschaffte historische oder Peer-Benchmarks. Der Katalog kann Medianwerte derselben Branche ergänzen, wenn mindestens fünf andere aktuelle, positive und hinreichend plausible Beobachtungen vorliegen. Ein Median aktueller Marktpreise ist ein relativer Vergleich, kein unabhängiger Beweis für den inneren Wert.
+Relative Modelle benötigen unabhängig beschaffte historische oder Peer-Benchmarks. Der Katalog kann Medianwerte derselben Branche ergänzen, wenn mindestens fünf andere aktuelle, positive und hinreichend plausible Beobachtungen vorliegen. Weicht Kurs × Aktienzahl um mehr als 20 % von der Marktkapitalisierung ab (ADR, Aktiengattung), werden Modelle zurückgehalten, die die Aktienzahl brauchen. Ein Median aktueller Marktpreise ist ein relativer Vergleich, kein unabhängiger Beweis für den inneren Wert.
 
 Der zentrale Wert gruppiert unterstützte Cashflow- und Gewinnmodelle, damit korrelierte Modelle nicht beliebig viele Stimmen erhalten. Dividendenmodelle dienen als Gegenprüfung, wenn derselbe Eigenkapital-Cashflow bereits die Ausschüttungen abbildet. Vorsichtig/Basis/optimistisch beschreiben Sensitivität; die äußersten Szenarien sind kein statistisches Konfidenzintervall und keine empfohlene Kaufspanne.
 
@@ -280,9 +280,12 @@ Die Depotansicht vergleicht drei Strategien mit gleichem Startkapital: SPY als S
 | Reentry-Sperre | 10 Kalendertage |
 | Stop-Loss / maximale Haltedauer | 25 % / 90 Kalendertage |
 | Take-Profit | deaktiviert (`null`) |
-| Trailing: Aktivierung / Abstand | 25 % / 20 % |
+| Trailing: Aktivierung / Abstand | 15 % / 10 % |
+| Ausführung eines Ausstiegs | nächster verfügbarer Schlusskurs nach dem Auslöser (`next_close`) |
 | Slippage | 5 Basispunkte je modellierter Transaktionsseite |
 | Freie Mittel | SPY |
+
+Jedes Depot startet in bar. Einstiege am Eröffnungstag werden direkt aus dem Startkapital bezahlt, der Rest geht zum selben Schlusskurs in SPY; Depot und Benchmark beginnen deshalb beim selben Wert (Startkapital abzüglich einer Slippage-Seite). Erst wenn Kapital an einem späteren Tag aus SPY in eine Position wechselt, fallen beide Seiten an.
 
 Benutzerkonfiguration kann diese Standardwerte überschreiben. `positionSize` nutzt Score, Eigenkapital und Gewichtsgrenzen; begrenzte Mittel müssen die Mindestfinanzierung erfüllen. Bruchteile von Aktien sind zulässig. Ausstiege verwenden die jeweils aktivierten Barrieren und Haltedauer. Optional konfigurierbare Sigma-Barrieren sind standardmäßig deaktiviert.
 
@@ -296,7 +299,7 @@ Kandidaten aus Signalen verwenden den ersten legitim handelbaren Schlusskurs nac
 
 Bei geänderter Konfiguration oder veralteter Curve-Builder-Version wird die zusammengehörige Simulation neu erstellt; historische Kurven dürfen nicht mit Positionen einer anderen Regelversion kombiniert werden. Abweichungen nach Kurs-Neudarstellungen werden gezählt. `portfolio_revisions` bewahrt bestimmte frühere Bücher bei Migrationen. Statistiken begrenzen CAGR-/Sharpe-Ausgaben bei zu kurzen Beobachtungsfenstern; aus wenigen Trades darf keine belastbare Erfolgsquote abgeleitet werden.
 
-`performance.ts`, `scripts/label-outcomes.ts` und die Backtest-/Analyse-Skripte bewerten gereifte Signale gegen SPY. Preispaare müssen vergleichbare Zeitpunkte besitzen; Ergebnisfenster, fehlende Kurse, wiederholte Ticker und überlappende Perioden beeinflussen die Aussage. Shadow-/Backtest-Ergebnisse ändern nicht selbstständig Live-Regeln.
+`performance.ts`, `scripts/label-outcomes.ts` und die Backtest-/Analyse-Skripte bewerten gereifte Signale gegen SPY. Sie messen wie das Depot ab `signalEntryDate`: dem ersten Schlusskurs, den die Beobachtung noch handeln konnte; eine Sichtung nach Börsenschluss beginnt erst mit der nächsten Sitzung. Enthält das Messfenster eine Kursbewegung von mehr als 60 % zwischen zwei Sitzungen, wird das Ergebnis erst nach einer Kursprüfung (`scripts/review-price-vintage.ts`) oder einer korrigierten Anbieterreihe geschrieben — dieselbe Regel wie für Depotkurse. Bereits gespeicherte Ergebnisse, die nachweislich auf einer fehlerhaften Kursreihe beruhen (`CORRUPT_OUTCOME_LABELS` in `electron/database.ts`, mit Beleg), werden beim Öffnen der Datenbank einmal in `portfolio_revisions` archiviert und bei jedem Öffnen entfernt, damit ein anderes Gerät sie nicht erneut importiert. Preispaare müssen vergleichbare Zeitpunkte besitzen; Ergebnisfenster, fehlende Kurse, wiederholte Ticker und überlappende Perioden beeinflussen die Aussage. Shadow-/Backtest-Ergebnisse ändern nicht selbstständig Live-Regeln.
 
 ### Speicherung und Synchronisierung
 
@@ -327,7 +330,8 @@ Bei geänderter Konfiguration oder veralteter Curve-Builder-Version wird die zus
 | `valuations.json` | Validierte periodisierte Fundamentaldatensätze |
 | `analysis-index.json` | Aktien-Suchvorschläge und Snapshot-Verfügbarkeit |
 | `analysis/<TICKER>.json` | Einzelanalyse |
-| `analysis-summary.json` | Kompakte Bewertungsanreicherung für Alerts |
+| `analysis-summary.json` | Bewertungen der Aktien mit Alert |
+| `peer-universe.json.gz` | Branchen und Kennzahlen für den Branchenvergleich |
 | `analysis-cache.json.gz` | Komprimierter Analysebestand für Veröffentlichung und Rückfall |
 
 `public/data/` und viele `tmp/`-/Build-Dateien sind erzeugte Artefakte. Ein fehlendes lokales JSON bedeutet nicht automatisch fehlende produktive Daten. Private Laufzeitdaten, Zugangssitzungen, Logdateien und Datenbankkopien nicht ungeprüft committen.

@@ -10,6 +10,11 @@ export function utcDateMs(value: string): number | null {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day ? ms : null;
 }
 
+/** SEC ownership XML may add a time zone to a plain date ("2026-12-16-05:00"); the date is what was filed. */
+export function withoutZone(date: string): string {
+  return date.replace(/^(\d{4}-\d{2}-\d{2})(?:Z|[+-]\d{2}:\d{2})$/, '$1');
+}
+
 /** ISO date or explicit-offset ISO instant only; never the machine's local timezone. */
 export function utcInstantMs(value?: string | null): number | null {
   if (!value) return null;

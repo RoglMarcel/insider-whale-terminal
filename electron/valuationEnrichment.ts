@@ -1,38 +1,36 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
-import { peerInputs, type PeerStock } from '../src/lib/valuationPeers';
-import type { FundamentalDatum, FairValueResult } from '../src/types/fairValue';
+import { peerInputs, type PeerUniverse } from '../src/lib/valuationPeers';
+import type { FairValueResult, FundamentalDatum } from '../src/types/fairValue';
 import { calculateFairValue } from './fairValue';
 import { AsyncCache } from '../src/lib/asyncCache';
 import { scopedFetch } from './scraper/cancellation';
-type Universe={stocks:PeerStock[];results:Record<string,{valuation:FairValueResult}>};
-const online=new AsyncCache<Universe>(300000,1);
+
+const PEERS_USED='Peer comparisons use the shared dated industry universe; derived ratios are not independent fundamental observations.';
+const NO_PEERS='No suitable current industry benchmarks in the shared catalogue.';
+const PEERS_OFFLINE='Industry comparison universe unavailable; standalone inputs only.';
+const PEER_UNIVERSE_URL='https://roglmarcel.github.io/insider-whale-web/data/peer-universe.json.gz';
+const published=new AsyncCache<PeerUniverse>(300000,1);
 let retryAfter=0;
-let cached: { file:string;mtime:number;stocks:PeerStock[];results:Record<string,{valuation:FairValueResult}> } | undefined;
+async function loadUniverse():Promise<PeerUniverse> {
+  const response=await scopedFetch(PEER_UNIVERSE_URL,{signal:AbortSignal.timeout(8000)});
+  if(!response.ok)throw new Error(`Shared industry universe: HTTP ${response.status}`);
+  const data=JSON.parse(gunzipSync(Buffer.from(await response.arrayBuffer()),{maxOutputLength:50000000}).toString()) as PeerUniverse;
+  if(!Array.isArray(data.stocks)||!data.results||typeof data.results!=='object')throw new Error('Shared industry universe is malformed');
+  return data;
+}
+/** Fair value with the industry benchmarks of `universe`, replacing any earlier ones and what was said about them. */
+export function valueWithPeers(ticker:string, inputs:Record<string,FundamentalDatum>, universe:PeerUniverse, now:number, warnings:string[], currency:string, industry=universe.stocks.find(s=>s.ticker===ticker)?.industry):FairValueResult {
+  const own=Object.fromEntries(Object.entries(inputs).filter(([key])=>!key.startsWith('peer')));
+  const peers=peerInputs(ticker,industry,universe.stocks,universe.results,now,currency);
+  const note=Object.keys(peers).some(key=>key.startsWith('peer'))?PEERS_USED:NO_PEERS;
+  return calculateFairValue({...own,...peers},now,[...warnings.filter(w=>![PEERS_USED,NO_PEERS,PEERS_OFFLINE].includes(w)),note],currency);
+}
+/** Values a stock with the industry benchmarks of the published catalogue. The catalogue build adds its own, from the data it just collected. */
 export async function enrichFromCatalogue(ticker:string, inputs:Record<string,FundamentalDatum>, now:number, warnings:string[], currency:string, industry?:string) {
-  let universe:Universe|undefined;
-  const resources=(process as NodeJS.Process & {resourcesPath?:string}).resourcesPath;
-  for (const file of [path.resolve('data/analysis-cache.json.gz'),...(resources?[path.join(resources,'app.asar','dist','data','analysis-cache.json.gz')]:[])]) {
-    try {
-      const mtime=fs.statSync(file).mtimeMs;
-      if (!cached || cached.file!==file || cached.mtime!==mtime) cached={...JSON.parse(gunzipSync(fs.readFileSync(file)).toString()),file,mtime};
-      universe=cached;break;
-    } catch { /* optional enrichment; preserve usable standalone inputs */ }
-  }
-  if(process.env.ANALYSIS_CATALOGUE_BUILD!=='1' && retryAfter<=Date.now())try {
-    universe=await online.get('published',async()=>{
-      const response=await scopedFetch('https://roglmarcel.github.io/insider-whale-web/data/analysis-cache.json.gz',{signal:AbortSignal.timeout(8000)});
-      if(!response.ok)throw new Error('Shared industry universe unavailable');
-      const bytes=Buffer.from(await response.arrayBuffer());if(bytes.length>25000000)throw new Error('Catalogue too large');
-      const data=JSON.parse(gunzipSync(bytes,{maxOutputLength:100000000}).toString()) as Universe;
-      if(!Array.isArray(data.stocks)||!data.results||typeof data.results!=='object')throw new Error('Invalid shared universe');return data;
-    });
-  } catch {retryAfter=Date.now()+60000;}
-  if(universe){
-    const sector=industry||universe.stocks.find(s=>s.ticker===ticker)?.industry;
-    const peers=peerInputs(ticker,sector,universe.stocks,universe.results,now,currency);
-    return calculateFairValue({...inputs,...peers},now,[...warnings,...(Object.keys(peers).length?['Peer comparisons use the shared dated industry universe; derived ratios are not independent fundamental observations.']:['No suitable current industry benchmarks in the shared catalogue.'])],currency);
-  }
-  return calculateFairValue(inputs,now,[...warnings,'Industry comparison universe unavailable; standalone inputs only.'],currency);
+  if(process.env.ANALYSIS_CATALOGUE_BUILD==='1')return calculateFairValue(inputs,now,warnings,currency);
+  let universe:PeerUniverse|undefined;
+  if(retryAfter<=Date.now())try {universe=await published.get('published',loadUniverse);}
+  catch(error) {retryAfter=Date.now()+60000;console.error('[valuation] peer comparison unavailable:',error);}
+  if(!universe)return calculateFairValue(inputs,now,[...warnings,PEERS_OFFLINE],currency);
+  return valueWithPeers(ticker,inputs,universe,now,warnings,currency,industry);
 }

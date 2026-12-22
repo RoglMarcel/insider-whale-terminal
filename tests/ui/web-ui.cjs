@@ -12,16 +12,17 @@ const bundle = buildSync({ stdin: { contents: `
   export { sampleSignals, sampleLogs } from './src/lib/sampleData';
   export { simulatePortfolio, emptyPortfolioState, computeStats, toOpenPosition, toClosedPosition } from './src/lib/portfolio-rules';
   export { buildInsiderOnly } from './src/lib/insider-only';
+  export { buildAlertsAbove80 } from './src/lib/alerts-above-80';
   export { DEFAULT_PORTFOLIO_CONFIG } from './src/types';
   export { summarizeAlertSources } from './src/lib/alert-sources';
   export { calculateFairValue } from './electron/fairValue';
 `, resolveDir: root }, bundle: true, platform: 'node', format: 'cjs', write: false, alias: { '@': path.join(root, 'src') } });
 const fixtureFile = path.join(root, 'tmp/ui-fixtures.cjs');
 fs.writeFileSync(fixtureFile, bundle.outputFiles[0].text);
-const { sampleSignals, sampleLogs, simulatePortfolio, emptyPortfolioState, computeStats, toOpenPosition, toClosedPosition, buildInsiderOnly, DEFAULT_PORTFOLIO_CONFIG, summarizeAlertSources, calculateFairValue } = require(fixtureFile);
+const { sampleSignals, sampleLogs, simulatePortfolio, emptyPortfolioState, computeStats, toOpenPosition, toClosedPosition, buildInsiderOnly, buildAlertsAbove80, DEFAULT_PORTFOLIO_CONFIG, summarizeAlertSources, calculateFairValue } = require(fixtureFile);
 const dates = Array.from({ length: 32 }, (_, i) => new Date(Date.UTC(2026, 8, 1 + i)).toISOString().slice(0, 10));
 const series = (fn) => Object.fromEntries(dates.map((d, i) => [d, fn(i)]));
-const input = { config: { ...DEFAULT_PORTFOLIO_CONFIG, inceptionDate: dates[0], slippageBps: 0 }, tradingDays: dates, spy: series(i => 100 + i * .2), prices: { AAA: series(i => 100 + i * .4) }, candidates: [{ ticker: 'AAA', score: 80, earliestDate: dates[0], signalId: null, source: 'signal' }] };
+const input = { config: { ...DEFAULT_PORTFOLIO_CONFIG, inceptionDate: dates[0], slippageBps: 0 }, tradingDays: dates, spy: series(i => 100 + i * .2), prices: { AAA: series(i => 100 + i * .4), HGH: series(i => 100 + i * .3) }, candidates: [{ ticker: 'AAA', score: 80, earliestDate: dates[0], signalId: null, source: 'signal' }, { ticker: 'HGH', score: 81, earliestDate: dates[0], signalId: null, source: 'signal' }] };
 const simulated = simulatePortfolio(input);
 const last = simulated.equity.at(-1);
 const open = simulated.positions.filter(p => !p.exitDate).map(p => toOpenPosition(p, input.prices[p.ticker][last.date], last.date, last.equity, input.config));
@@ -31,6 +32,8 @@ Object.assign(portfolio.meta, { available: true, readOnly: true, firstDate: date
 portfolio.meta.note = 'Computed by the scheduled run — hosted build reads the published result.';
 portfolio.insiderOnly = buildInsiderOnly(input, '2026-09-23T12:00:00Z');
 portfolio.insiderOnly.state.meta.readOnly = true;
+portfolio.alertsAbove80 = buildAlertsAbove80(input, '2026-11-01T12:00:00Z');
+portfolio.alertsAbove80.state.meta.readOnly = true;
 const fixtures = {
   'signals.json': sampleSignals.map(s => ({ ...s, breakdown: { ...s.breakdown, notes: [...s.breakdown.notes, '⚡ Recorded insider buying ×1.2'] } })),
   'meta.json': { version: 'ui-test', generatedAt: '2026-10-02T12:00:00Z', runs: sampleLogs, vix: null },
@@ -63,14 +66,15 @@ async function checkPage(page, label) {
   await page.screenshot({ path: path.join(out, `${label}.png`) });
 }
 async function navigate(page, width, view) {
-  const labels = { dashboard: /^Alerts$/, portfolio: /^(Paper|Portfolio)$/, history: /^(History|Verlauf)$/, settings: /^(Setup|Settings)$/, watchlist: /\b(Watch|Watchlist)\b/ };
+  const labels = { analysis: /^(Analysis|Analyse)$/, dashboard: /^Alerts$/, portfolio: /^(Paper|Portfolio|Depot)$/, history: /^(History|Verlauf)$/, settings: /^(Setup|Settings)$/, watchlist: /\b(Watch|Watchlist)\b/ };
   if (width < 768) await page.locator('nav').filter({ has: page.locator('button[aria-current]') }).getByRole('button', { name: labels[view] }).click();
   else {
     if (width < 1024) await page.getByRole('button', { name: /^(Open menu|Menü öffnen)$/, exact: true }).click();
     await page.locator('aside').getByRole('button', { name: labels[view] }).click();
   }
 }
-async function contextPage(width, mode = 'full') {
+/** `owner` sees every view; `member` (a key holder) has no backtest, history or source list. */
+async function contextPage(width, mode = 'full', role = 'owner') {
   const context = await browser.newContext({ viewport: { width, height: width < 768 ? 844 : 1000 }, locale: 'en-US', reducedMotion: 'reduce' });
   const page = await context.newPage();
   currentPage = page;
@@ -79,6 +83,12 @@ async function contextPage(width, mode = 'full') {
     const name = new URL(route.request().url()).pathname.split('/').pop();
     if (mode === 'error' && ['signals.json', 'meta.json', 'portfolio.json'].includes(name)) return route.fulfill({ status: 503, body: 'Service unavailable' });
     let data = fixtures[name];
+    if (name === 'portfolio.json' && ['legacy-three', 'mismatched-fourth', 'mismatched-policy'].includes(mode)) {
+      data = JSON.parse(JSON.stringify(data));
+      if (mode === 'legacy-three') delete data.alertsAbove80;
+      else if (mode === 'mismatched-policy') data.alertsAbove80.state.config.trailArm = .25;
+      else data.alertsAbove80.state.equity.splice(10, 1);
+    }
     if (mode === 'sales' && name === 'signals.json') {
       const date = new Date(Date.now() - 23 * 86400000).toISOString().slice(0, 10);
       data = [{ ...sampleSignals[0], ticker: 'SMCI', companyName: 'Super Micro Computer', insiderCount: 0, totalDollarVolume: 0, topInsiderRole: null, tradeDate: null, filingDate: null, insiderFlow: undefined,
@@ -174,18 +184,72 @@ async function contextPage(width, mode = 'full') {
     await checkPage(page, `${width}-watchlist`);
     await page.getByRole('button', { name: 'Remove from watchlist', exact: true }).click();
     assert((await page.locator('main').innerText()).includes('Your watchlist is empty'));
+    await navigate(page, width, 'analysis');
+    await page.getByRole('button', { name: 'Analyze stock', exact: true }).waitFor();
+    await checkPage(page, `${width}-analysis`);
     await navigate(page, width, 'portfolio');
     await page.locator('.portfolio-summary').first().waitFor();
-    assert.equal(await page.locator('.portfolio-summary').count(), 3);
+    assert.equal(await page.locator('.portfolio-summary').count(), 4);
     assert.equal(await page.locator('.portfolio-headline').evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(23, 23, 28)');
     assert.equal(await page.getByRole('checkbox', { name: /cash.drag/i }).count(), 0);
     assert((await page.locator('.portfolio-headline').innerText()).includes('$' + portfolio.equity.at(-1).equity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })));
+    const comparison = page.locator('.four-portfolios');
+    const line = key => comparison.locator(`.portfolio-line-${key} .recharts-line-curve`);
+    await line('above80').waitFor();
+    assert.equal(await line('above80').getAttribute('stroke-dasharray'), null, 'Yellow line is solid');
+    assert.equal(await comparison.locator('.portfolio-summary').nth(3).locator('line').getAttribute('stroke-dasharray'), null, 'Yellow card swatch is solid');
+    for (const key of ['market','overlay','insider','above80']) assert.equal(await line(key).getAttribute('stroke-width'), '3');
+    assert.notEqual(await line('insider').evaluate(el=>getComputedStyle(el).stroke), await line('overlay').evaluate(el=>getComputedStyle(el).stroke), 'Concentrated and overlay curves have distinct colors');
+    assert(await line('market').getAttribute('stroke-dasharray'), 'Benchmark remains dashed');
+    assert.equal(await comparison.locator('.recharts-cartesian-axis-tick-value').first().evaluate(el=>getComputedStyle(el).fontSize),'13px','Axis labels use the larger size');
+    const paths = await comparison.locator('.recharts-line-curve').evaluateAll(nodes => nodes.map(el=>el.getAttribute('d')));
+    const focusThird = comparison.getByRole('button', {name:'Highlight 3 · Concentrated signals',exact:true});
+    await focusThird.click();
+    assert.equal(await focusThird.getAttribute('aria-pressed'), 'true');
+    assert.equal(await line('insider').getAttribute('stroke-opacity'), '1');
+    assert.equal(await line('overlay').getAttribute('stroke-opacity'), '0.28');
+    await focusThird.focus(); await page.keyboard.press('Space');
+    assert.equal(await focusThird.getAttribute('aria-pressed'), 'false', 'Keyboard toggles focus off');
+    await comparison.getByRole('button', {name:'Highlight 4 · alerts >80 only',exact:true}).click();
+    await comparison.getByRole('button', {name:'Show all lines',exact:true}).click();
+    for (const key of ['market','overlay','insider','above80']) assert.equal(await line(key).getAttribute('stroke-opacity'), '1');
+    assert.deepEqual(await comparison.locator('.recharts-line-curve').evaluateAll(nodes => nodes.map(el=>el.getAttribute('d'))), paths, 'Highlighting never changes plotted data or scale');
+    const plotBounds=await comparison.locator('.portfolio-comparison-chart').boundingBox();
+    const cardBounds=await comparison.locator('.portfolio-comparison-grid').boundingBox();
+    assert(plotBounds.y >= cardBounds.y+cardBounds.height, 'Full-width chart is below cards');
+    assert(Math.abs(plotBounds.width-cardBounds.width)<2, 'Chart uses the full card-row width');
+    if(width===1440){
+      await comparison.locator('.portfolio-end-labels text').last().waitFor();
+      assert.equal(await comparison.locator('.portfolio-end-labels text').count(),4);
+      const boxes=await comparison.locator('.portfolio-end-labels text').evaluateAll(nodes=>nodes.map(el=>{const b=el.getBoundingClientRect();return{top:b.top,bottom:b.bottom,right:b.right}}).sort((a,b)=>a.top-b.top));
+      for(let i=1;i<boxes.length;i++)assert(boxes[i].top>=boxes[i-1].bottom+3,'Endpoint labels do not overlap');
+      assert(boxes.every(b=>b.right<=plotBounds.x+plotBounds.width+1),'Endpoint labels stay within chart');
+      const cards=await comparison.locator('.portfolio-summary').evaluateAll(nodes=>nodes.map(el=>el.getBoundingClientRect().top));
+      assert(Math.max(...cards)-Math.min(...cards)<2,'Four cards share one desktop row');
+    }else assert.equal(await comparison.locator('.portfolio-end-labels').count(),0,'Compact plots leave space for the data');
+    const surface=comparison.locator('svg.recharts-surface');
+    await surface.focus(); await page.keyboard.press('ArrowRight');
+    await comparison.locator('.recharts-tooltip-wrapper').waitFor({state:'visible'});
+    await comparison.locator('.recharts-tooltip-item-name').filter({hasText:'1 · S&P 500'}).waitFor({state:'visible'});
+    const tooltip=await comparison.locator('.recharts-tooltip-wrapper').innerText();
+    for(const label of ['1 · S&P 500','2 · Small positions + S&P 500','3 · Concentrated signals','4 · alerts >80 only'])assert(tooltip.includes(label),'Shared tooltip includes '+label);
+    await comparison.getByRole('button',{name:'Show all lines',exact:true}).focus();
+    await page.mouse.move(0,0);
     await checkPage(page, `${width}-portfolio-2`);
-    await page.getByRole('button', { name: '3 · Insider-only', exact: true }).click();
+    await page.getByRole('button', { name: '3 · Concentrated signals', exact: true }).click();
     await page.getByRole('button', { name: /Rules.*Assumptions/i }).click();
     assert.equal(await page.locator('.portfolio-description').count(), 1);
-    assert.equal(await page.locator('main').evaluate(el => el.innerText.split('Insider-only: $10,000 start').length - 1), 1);
+    assert.equal(await page.locator('main').evaluate(el => el.innerText.split('Concentrated signals: $10,000 start').length - 1), 1);
     await checkPage(page, `${width}-portfolio-3`);
+    await page.getByRole('button', { name: '4 · alerts >80 only', exact: true }).click();
+    const fourthRules = page.getByRole('button', { name: /Rules.*Assumptions/i });
+    if (await fourthRules.getAttribute('aria-expanded') !== 'true') await fourthRules.click();
+    const fourthText = await page.locator('main').innerText();
+    assert(fourthText.includes('exactly 80 does not qualify'));
+    assert(fourthText.includes('Score > 80; exactly 80 is excluded'));
+    assert(fourthText.includes('HGH'));
+    assert(!fourthText.includes('AAA'), 'Fourth details exclude the exact-80 position');
+    await checkPage(page, `${width}-portfolio-4`);
     await page.getByRole('button', { name: '$', exact: true }).click();
     await page.getByRole('button', { name: 'Log', exact: true }).click();
     await page.getByRole('checkbox', { name: 'Trade markers', exact: true }).uncheck();
@@ -205,6 +269,12 @@ async function contextPage(width, mode = 'full') {
     await checkPage(page, `${width}-settings-de`);
     await navigate(page, width, 'history');
     assert(!/\bOct\b|\bSep\b|\bAM\b|\bPM\b/.test(await page.locator('main').innerText()), 'German dates and time format in history');
+    await navigate(page, width, 'portfolio');
+    await page.getByRole('button', { name: '4 · alerts >80 only', exact: true }).click();
+    const germanRules = page.getByRole('button', { name: /Regel.*Annahmen/i });
+    if (await germanRules.getAttribute('aria-expanded') !== 'true') await germanRules.click();
+    assert((await page.locator('main').innerText()).includes('Score > 80; genau 80 ist ausgeschlossen'));
+    await checkPage(page, `${width}-portfolio-4-de`);
     await navigate(page, width, 'dashboard');
     await page.locator('main [role="button"][aria-label="NVDA"]').click();
     await page.getByText('Weitere Bewertungsmodelle',{exact:true}).click();
@@ -216,6 +286,17 @@ async function contextPage(width, mode = 'full') {
     await page.getByRole('button', {name:'Schließen',exact:true}).click();
     assert.equal(jsErrors.length, 0, jsErrors.join('\n'));
     results.push({ width, result: 'passed' });
+    await context.close();
+  }
+  for (const mode of ['legacy-three', 'mismatched-fourth', 'mismatched-policy']) {
+    const { page, context, jsErrors } = await contextPage(390, mode);
+    await navigate(page, 390, 'portfolio');
+    await page.locator('.portfolio-summary').first().waitFor();
+    assert.equal(await page.locator('.portfolio-summary').count(), 4);
+    assert((await page.locator('.portfolio-summary').nth(3).innerText()).includes('Awaiting a matching replay'));
+    if (mode === 'legacy-three') assert(await page.getByRole('button', { name: '4 · alerts >80 only', exact: true }).isDisabled());
+    assert.equal(jsErrors.length, 0, jsErrors.join('\n'));
+    await checkPage(page, `390-${mode}`);
     await context.close();
   }
   for (const mode of ['empty', 'no-high', 'error']) {

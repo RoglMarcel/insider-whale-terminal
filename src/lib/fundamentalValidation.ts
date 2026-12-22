@@ -34,5 +34,15 @@ export function validateFundamentals(raw: Record<string, FundamentalDatum>, now:
     for(const key of ['shares','fcfProxyPerShare','normalizedFcfePerShare','fcfePerShare','salesPerShare','operatingCashPerShare'])delete inputs[key];
     warnings.push('FCF/shares conflicts with reported FCF per share; units, period or split basis require review. Share-dependent models withheld.');
   }
+  // For an ADR or one of several share classes the provider counts ordinary (or
+  // class-equivalent) shares, while the quote is for the listed unit: TSM trades
+  // at five ordinary shares per ADR, and per-share cashflow was a fifth of the
+  // real one. Price × shares must reproduce the market cap. It does within 5% for
+  // 96% of the catalogue; beyond 20% the per-share figures are on another basis.
+  const price=inputs.price?.value,count=inputs.shares?.value,cap=inputs.marketCap?.value;
+  if(price!=null && count!=null && cap!=null && cap>0 && Math.abs(price*count/cap-1)>.2) {
+    for(const key of ['shares','fcfPerShare','fcfProxyPerShare','normalizedFcfePerShare','fcfePerShare','salesPerShare','operatingCashPerShare','bookPerShare','tangibleBookPerShare'])delete inputs[key];
+    warnings.push('Share count does not match the quoted listing (ADR ratio, share class or outdated price). Share-dependent models withheld.');
+  }
   return inputs;
 }

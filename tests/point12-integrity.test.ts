@@ -1,3 +1,4 @@
+import { withoutZone } from '../src/lib/utcDate';
 import { describe, expect, it } from 'vitest';
 import { mapOwnershipDocument } from '../electron/scraper/edgar';
 import { selectTradeRevisions } from '../electron/tradeRevisions';
@@ -11,6 +12,12 @@ const map = (accession: string, transactions=[tx('2026-09-01')], amendment=false
 const original='0000000099-26-000001', amended='0000000099-26-000002';
 
 describe('transaction integrity', () => {
+  it('reads an SEC date with a time zone as that date',()=>{
+    // COSM, 16 December 2026: rejected as invalid while suppressing OpenInsider's copy of the filing.
+    const rows=map('0001477932-26-007603',[tx('2026-09-01-05:00')]);
+    expect(rows[0].tradeDate).toBe('2026-09-01');
+    expect(withoutZone('2026-09-01Z')).toBe('2026-09-01');expect(withoutZone('2026-09-01')).toBe('2026-09-01');expect(withoutZone('n/a')).toBe('n/a');
+  });
   it('keeps separate trade dates and every joint owner without multiplying dollars', () => {
     const rows=map(original,[tx('2026-09-01'),tx('2026-09-02',20)],false,[owner('1','Jane'),owner('2','John')]);
     expect(rows.map(t=>t.tradeDate)).toEqual(['2026-09-01','2026-09-02']);

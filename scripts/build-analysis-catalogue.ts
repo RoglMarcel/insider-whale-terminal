@@ -6,10 +6,13 @@ import { calculateFairValue } from '../electron/fairValue';
 import { parseStockDirectory, type CatalogueStock } from '../electron/analysisCatalogue';
 import type { StockAnalysis } from '../src/types/analysis';
 import { upgradeFairValue } from '../src/lib/fairValueDisplay';
-import { peerInputs } from '../src/lib/valuationPeers';
+import { peerUniverse } from '../src/lib/valuationPeers';
+import { valueWithPeers } from '../electron/valuationEnrichment';
+import { refreshQueue } from '../src/lib/catalogueQueue';
 import { compareExternalFairValues } from '../electron/scraper/externalFairValue';
 
-interface Cache { stocks: CatalogueStock[]; results: Record<string, StockAnalysis> }
+/** `attempts`: when each stock was last looked up, successful or not (epoch ms). */
+interface Cache { stocks: CatalogueStock[]; results: Record<string, StockAnalysis>; attempts: Record<string, number> }
 process.env.ANALYSIS_CATALOGUE_BUILD='1'; // use this runner's universe, not a prior deployed catalogue
 const root = path.resolve('public/data');
 const cacheFile = path.resolve('data/analysis-cache.json.gz');
@@ -32,12 +35,12 @@ async function get(url: string): Promise<string> {
 
 async function main() {
   fs.mkdirSync(path.join(root, 'analysis'), { recursive: true });
-  let cache: Cache = { stocks: [], results: {} };
-  try { cache = JSON.parse(gunzipSync(fs.readFileSync(cacheFile)).toString()); } catch { /* first run */ }
+  let cache: Cache = { stocks: [], results: {}, attempts: {} };
+  try { cache = { attempts: {}, ...JSON.parse(gunzipSync(fs.readFileSync(cacheFile)).toString()) }; } catch { /* first run */ }
   // Recalculate with the new methodology while preserving original source dates.
   for (const result of Object.values(cache.results)) {
     const old = upgradeFairValue(result.valuation);
-    const recalculated = calculateFairValue(old.inputs, Date.parse(old.calculatedAt), old.warnings.filter(w=>!w.startsWith('Model corridor is')), old.currency);
+    const recalculated = calculateFairValue(old.inputs, Date.parse(old.calculatedAt), old.warnings, old.currency);
     result.valuation = {...recalculated,currency:old.currency,quote:old.quote};
     result.valuation.externalComparisons = compareExternalFairValues(result.valuation, old.externalComparisons || []);
   }
@@ -81,7 +84,10 @@ async function main() {
       if (signal.breakdown?.fairValue?.fairValue != null) {
         const observed = upgradeFairValue(signal.breakdown.fairValue);
         const old = cache.results[signal.ticker]?.valuation;
-        if (!old || Date.parse(observed.calculatedAt)>Date.parse(old.calculatedAt)) cache.results[signal.ticker]={ticker:signal.ticker,valuation:observed,origin:'snapshot'};
+        if (!old || Date.parse(observed.calculatedAt)>Date.parse(old.calculatedAt)) {
+          cache.results[signal.ticker]={ticker:signal.ticker,valuation:observed,origin:'snapshot'};
+          cache.attempts[signal.ticker]=Date.parse(observed.calculatedAt);
+        }
       }
     }
   } catch { /* no alerts published on this run */ }
@@ -95,10 +101,8 @@ async function main() {
     saveCache(bytes);
     fs.writeFileSync(path.join(root, 'analysis-cache.json.gz'), bytes);
   }
-  const age = (s: CatalogueStock) => cache.results[s.ticker]?.valuation.version === 3 && cache.results[s.ticker].valuation.externalComparisons?.some(c => c.provider==='fairvaluecalculator') ? Date.parse(cache.results[s.ticker].valuation.calculatedAt) : 0;
   const priorities = new Set(['AAPL','NVDA','PEP','MCD','GME','MSFT','AMZN','GOOGL','META','TSLA','BRK-B','SAP.DE','ASML.AS','SHEL.L','7203.T','0700.HK',...alertTickers]);
-  const queue = cache.stocks.filter(s => process.env.ANALYSIS_FORCE === '1' || Date.now() - age(s) > 18 * 3600_000)
-    .sort((a,b) => Number(priorities.has(b.ticker)) - Number(priorities.has(a.ticker)) || age(a) - age(b) || (b.marketCap ?? 0) - (a.marketCap ?? 0));
+  const queue = refreshQueue(cache.stocks, cache.attempts, priorities, Date.now(), process.env.ANALYSIS_FORCE === '1');
   const limit = Number(process.env.ANALYSIS_MAX_REFRESH || 2000);
   const selected = queue.slice(0, limit);
   console.log(`Analysis catalogue: ${cache.stocks.length} stocks; refreshing ${selected.length} of ${queue.length} due`);
@@ -113,7 +117,7 @@ async function main() {
         if (valuation.warnings.some(w => /HTTP 429/.test(w))) {
           rateLimited = true;
           console.warn('Source rate limit: stopping collection; preserving dated snapshots until the next scheduled run.');
-        }
+        } else cache.attempts[stock.ticker] = Date.now();
         const old = cache.results[stock.ticker];
         // Keep a usable prior snapshot, with its original timestamp, after source outages.
         if (valuation.status !== 'unavailable' || !old || old.valuation.version !== 3) cache.results[stock.ticker] = { ticker: stock.ticker, valuation, origin: 'snapshot' };
@@ -124,13 +128,11 @@ async function main() {
   }));
   checkpoint();
   // Shared peer enrichment also used by standalone Desktop and alert collection.
-  const universe = JSON.parse(JSON.stringify(cache.results)) as Cache['results'];
+  const universe = peerUniverse(cache.stocks, cache.results);
   for (const stock of cache.stocks) {
     const result=cache.results[stock.ticker]; if(!result)continue;
-    const old=result.valuation, at=Date.parse(old.calculatedAt);
-    const inputs=Object.fromEntries(Object.entries(old.inputs).filter(([k])=>!k.startsWith('peer')));
-    const peers=peerInputs(stock.ticker,stock.industry,cache.stocks,universe,at,old.currency);
-    const next=calculateFairValue({...inputs,...peers},at,old.warnings.filter(w=>!w.startsWith('Model corridor is')),old.currency);
+    const old=result.valuation;
+    const next=valueWithPeers(stock.ticker,old.inputs,universe,Date.parse(old.calculatedAt),old.warnings,old.currency,stock.industry);
     result.valuation=upgradeFairValue({...next,quote:old.quote});
     result.valuation.externalComparisons=compareExternalFairValues(result.valuation,old.externalComparisons||[]);
   }
@@ -139,7 +141,8 @@ async function main() {
   }
   const generatedAt = new Date().toISOString();
   fs.writeFileSync(path.join(root, 'analysis-index.json'), JSON.stringify({ generatedAt, stocks: cache.stocks.map(s => ({ ...s, available: cache.results[s.ticker]?.valuation.version === 3, asOf: cache.results[s.ticker]?.valuation.calculatedAt })) }));
-  fs.writeFileSync(path.join(root,'analysis-summary.json'), JSON.stringify({generatedAt,stocks:Object.fromEntries(Object.entries(cache.results).map(([ticker,result])=>[ticker,{...result.valuation,inputs:{},models:[]}]))}));
+  fs.writeFileSync(path.join(root,'analysis-summary.json'), JSON.stringify({generatedAt,stocks:Object.fromEntries([...alertTickers].flatMap(ticker=>cache.results[ticker]?[[ticker,{...cache.results[ticker].valuation,inputs:{},models:[]}]]:[]))}));
+  fs.writeFileSync(path.join(root,'peer-universe.json.gz'), gzipSync(JSON.stringify(universe)));
   const compressed = gzipSync(JSON.stringify(cache));
   saveCache(compressed);
   fs.writeFileSync(path.join(root, 'analysis-cache.json.gz'), compressed);

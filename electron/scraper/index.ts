@@ -47,6 +47,7 @@ import {
   pruneOldData,
   getTickerMeta,
   upsertTickerMeta,
+  type TickerMeta,
   upsertInsiderFlow,
   replaceInsiderSalesSnapshot,
   getNetInsiderFlow,
@@ -434,7 +435,7 @@ export interface StockAnalysisData {
   notFound?: boolean;
 }
 
-/** Enrichment values change at most daily; cached rows older than this refetch. */
+/** Enrichment values change at most daily; older ones stay in use while they are refetched. */
 const TICKER_META_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
@@ -444,9 +445,10 @@ const TICKER_META_TTL_MS = 24 * 60 * 60 * 1000;
  * otherwise which tickers get a `marketCap` is decided by array position.
  *
  * That matters more than it looks: `marketCap` is what selects the ladder in
- * `getDollarVolumePoints`, and the absolute fallback ladder scores the same buy
- * several times higher than the cap-relative one. An arbitrary cut-off means an
- * arbitrary subset of signals is scored on the generous scale.
+ * `getDollarVolumePoints`, and the two ladders disagree by a factor of several
+ * in either direction: the absolute one is generous to a small buy in a large
+ * company and stingy to a large buy in a tiny one. So the tickers without any
+ * known market cap come first; the rest only refresh a value already in use.
  *
  * `prewarmTrackRecords` and the Finviz fallback already rank their work; this
  * phase was the only one that did not. Politician-only aggregates carry neither
@@ -459,7 +461,24 @@ function rankedForEnrichment(aggregates: TickerAggregate[]): TickerAggregate[] {
     const options = agg.options.reduce((m, o) => Math.max(m, o.premiumTotal ?? o.notional ?? 0), 0);
     return Math.max(insider, options);
   };
-  return [...aggregates].sort((a, b) => weight(b) - weight(a));
+  return [...aggregates].sort((a, b) => Number(a.marketCap != null) - Number(b.marketCap != null) || weight(b) - weight(a));
+}
+
+/** Put the last known company context on an aggregate. */
+function applyTickerMeta(agg: TickerAggregate, meta: TickerMeta): void {
+  if (meta.marketCap) agg.marketCap = meta.marketCap;
+  if (meta.sector) agg.sector = meta.sector;
+  const { shortPctFloat, floatShares, avgDollarVolume, pctFrom52wHigh } = meta;
+  if (shortPctFloat != null || floatShares != null || avgDollarVolume != null || pctFrom52wHigh != null) {
+    agg.stats = { shortPctFloat, floatShares, avgDollarVolume, pctFrom52wHigh };
+  }
+  // The countdown is recomputed, never cached; a date that has passed says nothing about the next one.
+  const days = meta.earningsDate ? daysUntil(meta.earningsDate) : null;
+  if (days != null && days >= 0) {
+    agg.earningsDate = meta.earningsDate;
+    agg.daysToEarnings = days;
+    if (meta.earningsTiming === 'AMC' || meta.earningsTiming === 'BMO') agg.earningsTiming = meta.earningsTiming;
+  }
 }
 
 /** Whole-calendar-day countdown to a YYYY-MM-DD date (0 = today, negative = past). */
@@ -970,60 +989,28 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
       
       const remainingTickers: string[] = [];
 
-      // 1. SQLite meta cache first (market cap / sector / earnings change at most
-      //    daily), then stockanalysis.com for cache misses. Bounded concurrency so a
-      //    big batch doesn't fire 100+ simultaneous requests (rate-limit/socket burst),
+      // 1. Everything already known, for every aggregate and before any request:
+      //    what the budget below does not reach keeps its last known values.
+      const due: TickerAggregate[] = [];
+      for (const agg of aggregates) {
+        const known = getTickerMeta(agg.ticker);
+        if (known) applyTickerMeta(agg, known);
+        if (!known || Date.now() - Date.parse(known.fetchedAt) > TICKER_META_TTL_MS) due.push(agg);
+        // A fresh row without any data is a negative-cache row (nothing found at
+        // all); the Playwright fallback would waste its budget on it every run.
+        else if (!agg.earningsDate && (known.marketCap != null || known.sector != null)) remainingTickers.push(agg.ticker);
+      }
+
+      // 2. Refresh from stockanalysis.com. Bounded concurrency so a big batch
+      //    doesn't fire 100+ simultaneous requests (rate-limit/socket burst),
       //    plus a total phase budget so a degraded host can't stall the scrape.
       const enrichmentCompleted = await withTimeout<boolean>(
-        () => mapLimit(rankedForEnrichment(aggregates), 6, async (agg) => {
-          let cached: ReturnType<typeof getTickerMeta> = null;
-          try {
-            cached = getTickerMeta(agg.ticker, TICKER_META_TTL_MS);
-          } catch {
-            /* cache is best-effort */
-          }
-          if (cached) {
-            if (cached.marketCap) agg.marketCap = cached.marketCap;
-            if (cached.sector) agg.sector = cached.sector;
-            if (
-              cached.shortPctFloat != null ||
-              cached.floatShares != null ||
-              cached.avgDollarVolume != null ||
-              cached.pctFrom52wHigh != null
-            ) {
-              agg.stats = {
-                shortPctFloat: cached.shortPctFloat,
-                floatShares: cached.floatShares,
-                avgDollarVolume: cached.avgDollarVolume,
-                pctFrom52wHigh: cached.pctFrom52wHigh,
-              };
-            }
-            if (cached.earningsDate) {
-              agg.earningsDate = cached.earningsDate;
-              // Recompute the countdown locally — never cache a countdown.
-              const d = daysUntil(cached.earningsDate);
-              if (d != null) agg.daysToEarnings = d;
-              if (cached.earningsTiming === 'AMC' || cached.earningsTiming === 'BMO') {
-                agg.earningsTiming = cached.earningsTiming;
-              }
-            } else if (cached.marketCap != null || cached.sector != null) {
-              remainingTickers.push(agg.ticker); // earnings still missing → Finviz fallback
-            }
-            // else: a negative-cache row (nothing found at all). Sending it to
-            // the Playwright fallback every run is the same wasted budget in a
-            // different phase.
-            return;
-          }
+        () => mapLimit(rankedForEnrichment(due), 6, async (agg) => {
           const e = await fetchStockAnalysisEarnings(agg.ticker);
           checkCancelled();
-          if (e?.marketCap) agg.marketCap = e.marketCap;
-          if (e?.sector) agg.sector = e.sector;
-          if (e?.earningsDate) {
-            agg.daysToEarnings = e.daysToEarnings;
-            agg.earningsDate = e.earningsDate;
-            if (e.earningsTiming) agg.earningsTiming = e.earningsTiming;
-          } else {
-            remainingTickers.push(agg.ticker); // earnings still missing → Finviz fallback
+          if (!e) { // timeout or rate limit: nothing learned, so the ticker stays due
+            if (!agg.earningsDate) remainingTickers.push(agg.ticker);
+            return;
           }
           // Equity stats pack (same host, /statistics/ page): short interest,
           // float, average volume. Average DOLLAR volume is derived from the
@@ -1032,7 +1019,7 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
           const stats = await fetchStockAnalysisStats(agg.ticker);
           checkCancelled();
           let avgDollarVolume: number | undefined;
-          if (stats?.avgVolume && e?.marketCap && stats.sharesOutstanding) {
+          if (stats?.avgVolume && e.marketCap && stats.sharesOutstanding) {
             avgDollarVolume = stats.avgVolume * (e.marketCap / stats.sharesOutstanding);
           }
           // Price context at the buy: drawdown from 52w high as of freshest trade date.
@@ -1045,65 +1032,41 @@ async function runScrapeInner(opts: RunScrapeOptions, startedAt: string): Promis
               .pop() ?? undefined;
           const pctFrom52wHigh = await fetchDrawdown52w(agg.ticker, asOfTrade);
           checkCancelled();
-          if (
-            (stats && (stats.shortPctFloat != null || stats.floatShares != null || avgDollarVolume != null)) ||
-            pctFrom52wHigh != null
-          ) {
-            agg.stats = {
-              shortPctFloat: stats?.shortPctFloat,
-              floatShares: stats?.floatShares,
-              avgDollarVolume,
-              pctFrom52wHigh,
-            };
-          }
-          if ((e && (e.marketCap || e.sector || e.earningsDate)) || stats || pctFrom52wHigh != null) {
-            try {
-              upsertTickerMeta({
-                ticker: agg.ticker,
-                marketCap: e?.marketCap,
-                sector: e?.sector,
-                earningsDate: e?.earningsDate,
-                earningsTiming: e?.earningsTiming,
-                shortPctFloat: stats?.shortPctFloat,
-                floatShares: stats?.floatShares,
-                avgDollarVolume,
-                pctFrom52wHigh,
-              });
-            } catch {
-              /* cache is best-effort */
-            }
-          } else if (e?.notFound) {
-            // Negative cache. Without it, a symbol with no page here — a bad
-            // ticker, an ETF, a delisted name — is retried on EVERY run at up to
-            // three requests each. 240 of 689 tickers were in exactly that state
-            // (143 of them the doubled-ticker corruption), and those retries
-            // consumed the whole 60s budget every run, which is why enrichment
-            // plateaued at 449. A row with no data but a fresh `fetched_at`
-            // records "we looked, there is nothing".
-            try {
-              upsertTickerMeta({ ticker: agg.ticker });
-            } catch {
-              /* cache is best-effort */
-            }
-          }
+          // A definitive "no such page" is recorded too, as a row without data.
+          // Otherwise a symbol without a page (a bad ticker, an ETF, a delisted
+          // name) is retried on EVERY run at up to three requests each: 240 of
+          // 689 tickers were in exactly that state (143 of them the doubled-ticker
+          // corruption), and those retries consumed the whole 60s budget.
+          upsertTickerMeta({
+            ticker: agg.ticker,
+            marketCap: e.marketCap,
+            sector: e.sector,
+            earningsDate: e.earningsDate,
+            earningsTiming: e.earningsTiming,
+            shortPctFloat: stats?.shortPctFloat,
+            floatShares: stats?.floatShares,
+            avgDollarVolume,
+            pctFrom52wHigh,
+          });
+          applyTickerMeta(agg, getTickerMeta(agg.ticker)!);
+          if (!agg.earningsDate) remainingTickers.push(agg.ticker); // earnings still missing → Finviz fallback
         }).then(() => true),
         60_000,
         false,
       );
       // Enrichment coverage is not cosmetic: a missing marketCap silently moves
-      // a signal onto the ABSOLUTE ladder in getDollarVolumePoints, which scores
-      // the same buy several times higher than the cap-relative one. Coverage
+      // a signal onto the ABSOLUTE ladder in getDollarVolumePoints. Coverage
       // had plateaued at 449 of 689 tickers with nothing reporting it.
       const withCap = aggregates.filter((a) => a.marketCap != null).length;
       console.log(`[scraper] enrichment: ${withCap}/${aggregates.length} aggregate(s) have a marketCap`);
       if (!enrichmentCompleted) {
         console.warn(
-          '[scraper] enrichment budget (60s) expired before every aggregate was processed — ' +
-            'the ranking puts the least significant ones last, but coverage is incomplete',
+          '[scraper] enrichment budget (60s) expired before every due ticker was refreshed; ' +
+            'those keep their last known values',
         );
       }
 
-      // 2. Fallback to Finviz Playwright quote page scraper for any remaining tickers
+      // 3. Fallback to Finviz Playwright quote page scraper for any remaining tickers
       if (remainingTickers.length) {
         const sortedRemaining = [...aggregates]
           .filter((a) => remainingTickers.includes(a.ticker))
